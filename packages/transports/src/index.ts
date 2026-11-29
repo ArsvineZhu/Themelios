@@ -33,3 +33,4 @@ export {
   serveApplication,
   type ApplicationListeners,
 } from "./host.js";
+export type { LocalControlOptions } from "./local/server.js";

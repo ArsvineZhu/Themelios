@@ -125,6 +125,7 @@ export const modelBindingSchema = z
   .readonly();
 
 export const promptRoleSchema = z.enum(["system", "user"]);
+export const promptOriginSchema = z.enum(["selected", "package", "instance"]);
 const modelRoleSchema = z.enum([
   ...promptRoleSchema.options,
   "assistant",
@@ -164,6 +165,15 @@ export const preparationPolicySchema = z
           mediaType: mimePatternSchema,
           recipe: modelNameSchema,
           parameters: jsonSchema.optional(),
+          alternatives: z
+            .array(
+              z.strictObject({
+                recipe: modelNameSchema,
+                parameters: jsonSchema.optional(),
+              }),
+            )
+            .readonly()
+            .optional(),
         }),
       )
       .readonly()
@@ -298,6 +308,12 @@ export const previewSchema = z
     taskSchema: jsonSchema.optional(),
     sentSchema: jsonSchema.optional(),
   })
+  .readonly();
+
+export const rawPromptPreviewSchema = previewSchema
+  .unwrap()
+  .omit({ model: true, sentSchema: true })
+  .extend({ mode: z.literal("prompt") })
   .readonly();
 
 export const taskRequirementsSchema = z

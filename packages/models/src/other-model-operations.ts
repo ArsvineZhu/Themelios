@@ -209,11 +209,14 @@ export async function transcript(
   }
   checkParts(bound, "transcribe", [{ kind: "media", ...request.audio }]);
   const { providerOptions } = requestParameters(bound);
-  if (request.language)
-    providerOptions.openai = {
-      ...providerOptions.openai,
-      language: request.language,
-    };
+  const { language, hint } = request;
+  const transcriptionOptions = {
+    openai: {
+      ...(providerOptions.openai ?? providerOptions["openai-compatible"]),
+      ...(language === undefined ? {} : { language }),
+      ...(hint === undefined ? {} : { prompt: hint }),
+    },
+  };
   const result = await retryModel(
     call,
     identity,
@@ -226,7 +229,7 @@ export async function transcript(
       const response = await transcribe({
         model: sdk,
         audio: request.audio.bytes,
-        providerOptions,
+        providerOptions: transcriptionOptions,
         maxRetries: 0,
         abortSignal: call.signal,
         timestampGranularities: granularity === "none" ? [] : [granularity],
@@ -236,6 +239,21 @@ export async function transcript(
     },
   );
   call.throwIfAborted("output");
+  return transcriptView(result, bound, granularity);
+}
+
+function transcriptMilliseconds(seconds: number, binding: string): number {
+  if (!Number.isFinite(seconds) || seconds < 0)
+    throw appError("model.output_invalid", { details: { binding } });
+  return Math.round(seconds * 1000);
+}
+
+function transcriptSegments(
+  result: Awaited<ReturnType<typeof transcribe>>,
+  bound: BoundModel,
+  granularity: "none" | "word" | "segment",
+) {
+  if (granularity === "none") return;
   // The SDK aliases words to segments when no segment intervals were returned.
   const reported =
     granularity === "word"
@@ -243,30 +261,30 @@ export async function transcript(
       : result.segments === result.words
         ? undefined
         : result.segments;
-  if (granularity !== "none" && !reported?.length && result.text.trim())
+  if (!reported?.length && result.text.trim())
     requireCapability(bound, "transcribe:" + granularity);
-  const milliseconds = (seconds: number) => {
-    if (!Number.isFinite(seconds) || seconds < 0)
+  return reported?.map((part) => {
+    const { binding } = bound.identity;
+    if (part.startSecond > part.endSecond)
       throw appError("model.output_invalid", {
-        details: { binding: identity.binding },
+        details: { binding },
       });
-    return Math.round(seconds * 1000);
-  };
-  const segments =
-    granularity === "none"
-      ? undefined
-      : reported?.map((part) => {
-          if (part.startSecond > part.endSecond)
-            throw appError("model.output_invalid", {
-              details: { binding: identity.binding },
-            });
-          return {
-            startMs: milliseconds(part.startSecond),
-            endMs: milliseconds(part.endSecond),
-            text: part.text,
-            granularity,
-          };
-        });
+    return {
+      startMs: transcriptMilliseconds(part.startSecond, binding),
+      endMs: transcriptMilliseconds(part.endSecond, binding),
+      text: part.text,
+      granularity,
+    };
+  });
+}
+
+function transcriptView(
+  result: Awaited<ReturnType<typeof transcribe>>,
+  bound: BoundModel,
+  granularity: "none" | "word" | "segment",
+): Transcript {
+  const { identity } = bound;
+  const segments = transcriptSegments(result, bound, granularity);
   const returnedModel = result.responses.at(-1)?.modelId;
   return {
     text: result.text,
@@ -279,7 +297,12 @@ export async function transcript(
     ...(result.language === undefined ? {} : { language: result.language }),
     ...(result.durationInSeconds === undefined
       ? {}
-      : { durationMs: milliseconds(result.durationInSeconds) }),
+      : {
+          durationMs: transcriptMilliseconds(
+            result.durationInSeconds,
+            identity.binding,
+          ),
+        }),
   };
 }
 

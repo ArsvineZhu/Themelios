@@ -347,13 +347,14 @@ export async function openSession<Api, S>(
     execution?.stop();
     const updates = configuration?.stop();
     const mapped = toAppError(error);
-    (diagnostics ?? boot).log("error", "runtime.start_failed", {
-      stage,
-      code: mapped.code,
-      ...(error instanceof AppError && error.details !== undefined
-        ? { details: error.details }
-        : {}),
-    });
+    if (mapped.code !== "runtime.instance_busy")
+      (diagnostics ?? boot).log("error", "runtime.start_failed", {
+        stage,
+        code: mapped.code,
+        ...(error instanceof AppError && error.details !== undefined
+          ? { details: error.details }
+          : {}),
+      });
     await execution?.drain(0);
     await updates;
     if (resources) await resources.close(closeOwned);

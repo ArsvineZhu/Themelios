@@ -1,10 +1,12 @@
 import { AppError, appError, toAppError } from "./errors.js";
+import type { Json } from "./json.js";
 
 export interface Progress {
   stage: string;
   completed?: number;
   total?: number;
   unit?: string;
+  details?: Json;
 }
 
 export interface CallOptions {

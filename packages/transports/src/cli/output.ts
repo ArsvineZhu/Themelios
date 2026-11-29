@@ -1,4 +1,4 @@
-import { access } from "node:fs/promises";
+import { access, type FileHandle } from "node:fs/promises";
 import { dirname } from "node:path";
 import { once } from "node:events";
 import {
@@ -32,32 +32,52 @@ export async function publishOutput(
   destination: string,
   result: unknown,
 ): Promise<void> {
+  const ref =
+    result &&
+    typeof result === "object" &&
+    "ref" in result &&
+    typeof result.ref === "string"
+      ? result.ref
+      : undefined;
+  return publish(
+    destination,
+    (file) => file.writeFile(jsonText(result, Infinity) + "\n", "utf8"),
+    ref,
+  );
+}
+
+export function publishStreamOutput(
+  destination: string,
+  body: ReadableStream<Uint8Array>,
+  signal?: AbortSignal,
+) {
+  return publish(destination, (file) =>
+    file.writeFile(streamChunks(body, signal)),
+  );
+}
+
+async function publish(
+  destination: string,
+  write: (file: FileHandle) => Promise<void>,
+  ref?: string,
+) {
   try {
-    await stageFile(
-      dirname(destination),
-      (file) => file.writeFile(jsonText(result, Infinity) + "\n", "utf8"),
-      (path) => publishNewFile(path, destination),
+    await stageFile(dirname(destination), write, (path) =>
+      publishNewFile(path, destination),
     );
   } catch (cause) {
-    const ref =
-      result !== null &&
-      typeof result === "object" &&
-      "ref" in result &&
-      typeof result.ref === "string"
-        ? result.ref
-        : undefined;
     const details = {
       path: destination,
       ...(ref === undefined ? {} : { ref }),
     };
-    const code =
+    throw appError(
       errorCode(cause) === "EEXIST"
         ? "storage.already_exists"
-        : "transport.delivery_failed";
-    throw appError(code, { details, cause });
+        : "transport.delivery_failed",
+      { details, cause },
+    );
   }
 }
-
 export async function writeStdout(
   text: string,
   signal?: AbortSignal,

@@ -144,6 +144,17 @@ export class SettingsDefinition<S> {
     );
   }
 
+  jsonSchema(): Json {
+    const shape = Object.assign(
+      {},
+      ...this.#sections.map(({ schema }) => schema.shape),
+    );
+    return z.toJSONSchema(z.strictObject(shape), {
+      io: "input",
+      unrepresentable: "any",
+    }) as Json;
+  }
+
   inputSchema(root: string): Json | undefined {
     const schema = this.#owners.get(root)?.schema.shape[root];
     if (!schema) return undefined;

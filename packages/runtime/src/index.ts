@@ -14,7 +14,13 @@ export {
   withOfflineInstance,
   type InstallationOptions,
   type Instance,
+  type InstanceSelection,
 } from "./installation.js";
+export type {
+  InstanceLocator,
+  InstanceProfile,
+  InstanceProfiles,
+} from "./profiles.js";
 export type { EndpointPublication, Endpoints } from "./lock.js";
 export { createNetwork, type Network, type NetworkOptions } from "./network.js";
 export type { InstanceInfo, InstancePaths } from "./paths.js";

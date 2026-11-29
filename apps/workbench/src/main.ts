@@ -39,8 +39,7 @@ export async function runWorkbench(options: {
         principal: localPrincipal,
         signal: signal.signal,
         useInstallation,
-        offline: (request) =>
-          maintain(options.installationRoot, request, application),
+        offline: (request) => maintain(request, application),
         serve,
         limits: (session) => session.configuration.snapshot().transports,
       },

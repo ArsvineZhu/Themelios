@@ -164,12 +164,24 @@ export const timePointSchema = z.strictObject({
 });
 export type TimePoint = z.infer<typeof timePointSchema>;
 
+/** UTC coordinates are Unix microseconds; runtime clock strings retain milliseconds. */
 export function utcPoint(iso: string): TimePoint {
-  const utc = toInstant(iso);
-  return { domain: UTC_TIME_DOMAIN.id, ticks: String(Date.parse(utc)) };
+  const parts = rfc3339Pattern.exec(iso);
+  if (!parts) throw appError("time.invalid", { details: { value: iso } });
+  const [, , , , , , , fraction = ""] = parts;
+  if (fraction.length > 6 && !/^0*$/.test(fraction.slice(6))) {
+    throw appError("time.precision_unsupported", {
+      details: { field: "timePoint", supportedPrecision: "microseconds" },
+    });
+  }
+  const utc = toInstant(iso.replace(/\.(\d{3})\d{1,}/, ".$1"));
+  const micros =
+    BigInt(Date.parse(utc)) * 1000n +
+    BigInt(fraction.slice(3, 6).padEnd(3, "0"));
+  return { domain: UTC_TIME_DOMAIN.id, ticks: micros.toString() };
 }
 
-export function pointToUtcIso(point: TimePoint): Instant {
+export function pointToUtcIso(point: TimePoint): string {
   if (!timePointSchema.safeParse(point).success) {
     throw appError("time.invalid", { details: { point } });
   }
@@ -178,12 +190,17 @@ export function pointToUtcIso(point: TimePoint): Instant {
       details: { expected: UTC_TIME_DOMAIN.id, actual: point.domain },
     });
   }
-  const date = new Date(Number(point.ticks));
+  const micros = BigInt(point.ticks);
+  const millis = micros >= 0n ? micros / 1000n : (micros - 999n) / 1000n;
+  const date = new Date(Number(millis));
   const iso = Number.isFinite(date.getTime()) ? date.toISOString() : undefined;
   if (!iso || !canonicalUtc.test(iso)) {
     throw appError("time.invalid", { details: { point } });
   }
-  return iso;
+  const remainder = micros - millis * 1000n;
+  return remainder === 0n
+    ? iso
+    : iso.slice(0, -1) + remainder.toString().padStart(3, "0") + "Z";
 }
 
 export const timeBoundarySchema = z.discriminatedUnion("kind", [
@@ -323,8 +340,8 @@ function knownTicks(boundary: TimeBoundary): bigint | undefined {
   return boundary.kind === "known" ? BigInt(boundary.point.ticks) : undefined;
 }
 
-function before(left: bigint | undefined, right: bigint | undefined): boolean {
-  return left !== undefined && right !== undefined && left < right;
+function atOrBefore(left: bigint | undefined, right: bigint | undefined): boolean {
+  return left !== undefined && right !== undefined && left <= right;
 }
 
 function inQueryRange(
@@ -332,7 +349,7 @@ function inQueryRange(
   qStart: bigint | undefined,
   qEnd: bigint | undefined,
 ): boolean {
-  return !before(ticks, qStart) && !before(qEnd, ticks);
+  return (qStart === undefined || ticks >= qStart) && (qEnd === undefined || ticks < qEnd);
 }
 
 function opaquePoint(
@@ -368,7 +385,7 @@ function matchOrderedInterval(
 ): RangeMatch {
   const knownStart = knownTicks(value.start);
   const knownEnd = knownTicks(value.end);
-  if (before(knownEnd, qStart) || before(qEnd, knownStart)) {
+  if (atOrBefore(knownEnd, qStart) || atOrBefore(qEnd, knownStart) || atOrBefore(knownEnd, knownStart)) {
     return "no_match";
   }
   if (qStart === undefined && qEnd === undefined) return "matches";
@@ -402,7 +419,11 @@ function matchDuration(
     return "matches";
   if (knownStart !== undefined && inQueryRange(knownStart, qStart, qEnd))
     return "matches";
-  if (knownEnd !== undefined && inQueryRange(knownEnd, qStart, qEnd))
+  if (
+    knownEnd !== undefined &&
+    (qStart === undefined || knownEnd > qStart) &&
+    (qEnd === undefined || knownEnd <= qEnd)
+  )
     return "matches";
   return "unknown";
 }
@@ -424,6 +445,7 @@ export function matchRange(
   if (domainKind === "opaque") return matchOpaque(value, query);
   const qStart = knownTicks(query.start);
   const qEnd = knownTicks(query.end);
+  if (atOrBefore(qEnd, qStart)) return "no_match";
   if (value.kind === "instant") {
     return inQueryRange(BigInt(value.at.ticks), qStart, qEnd)
       ? "matches"

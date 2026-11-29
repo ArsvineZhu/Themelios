@@ -9,4 +9,4 @@ const bytes = new TextEncoder().encode("A茶B");
 console.log(decodeUtf8(selectUtf8(bytes, {kind: "text", start: 1, end: 4})));
 ```
 
-`@themelios/core/time` 提供 `utcPoint`、`pointToUtcIso`、`comparePoints`、`matchRange` 和时域 Schema。`utcPoint("2026-11-18T20:00:00+08:00")` 对应 UTC `2026-11-18T12:00:00.000Z`。
+`@themelios/core/time` 提供 `utcPoint`、`pointToUtcIso`、`comparePoints`、`matchRange` 和时域 Schema。UTC 的业务坐标为自 Unix epoch 起算的有符号微秒，以十进制字符串表示。运行时钟的 `Instant` 保持毫秒 ISO 字符串。`pointToUtcIso(utcPoint("1969-12-31T23:59:59.999999Z"))` 可读回原精度。

@@ -28,10 +28,14 @@ import {
 export type { MediaAdapterOptions } from "./ffmpeg.js";
 
 const clipParameters = z.strictObject({});
+const videoParameters = z.strictObject({
+  withoutAudio: z.boolean().default(false),
+});
 const frameDimension = z.int().positive().default(1600);
 const frameParameters = z.strictObject({
   maxWidth: frameDimension,
   maxHeight: frameDimension,
+  maxFrames: z.int().min(1).max(64).default(4),
 });
 const audio = "media.audio";
 const video = "video.clip";
@@ -139,9 +143,24 @@ async function clip(
   input: MediaInput,
   work: MediaWorkspace,
   recipe: keyof typeof clips,
+  withoutAudio: boolean,
 ) {
   const selected = await selection(input, work);
   const { name, mediaType, flags } = clips[recipe];
+  const encoding =
+    recipe === video && withoutAudio
+      ? [
+          "-map",
+          "0:V:0",
+          "-c:v",
+          "libx264",
+          "-preset",
+          "fast",
+          "-pix_fmt",
+          "yuv420p",
+          "-an",
+        ]
+      : flags;
   const path = join(work.directory, name);
   const bounds = selected
     ? [
@@ -152,7 +171,7 @@ async function clip(
       ]
     : [];
   // Decode leading packets so codecs with a bit reservoir can reconstruct the start of the cut.
-  await work.convert([], [...flags, ...bounds], path);
+  await work.convert([], [...encoding, ...bounds], path);
   const bytes = await work.readOutput(path);
   const durationMs = await work.durationMs(path);
   if (!durationMs)
@@ -174,25 +193,35 @@ async function clip(
   );
 }
 
-async function inspectFrame(
+async function inspectFrames(
   work: MediaWorkspace,
   { startMs, endMs }: Cut = { startMs: 0, endMs: Infinity },
 ) {
-  const [entry = ""] = await Array.fromAsync(
+  const entries = await Array.fromAsync(
     new Bun.Glob(framePrefix + "*" + pngSuffix).scan({ cwd: work.directory }),
   );
-  const atMs =
-    Number.parseInt(entry.slice(framePrefix.length, -pngSuffix.length), 10) /
-    ffmpegTicksPerMillisecond;
-  if (!(atMs >= startMs && atMs < endMs)) {
+  const ordered = entries
+    .map((entry) => ({
+      entry,
+      atMs:
+        Number.parseInt(
+          entry.slice(framePrefix.length, -pngSuffix.length),
+          10,
+        ) / ffmpegTicksPerMillisecond,
+    }))
+    .filter(({ atMs }) => atMs >= startMs && atMs < endMs)
+    .sort((a, b) => a.atMs - b.atMs);
+  if (!ordered.length) {
     throw appError("content.range_invalid", {
       details: { reason: "No decoded frame in the selected time range" },
     });
   }
-  return {
-    atMs,
-    bytes: await work.readOutput(join(work.directory, entry)),
-  };
+  return Promise.all(
+    ordered.map(async ({ entry, atMs }) => ({
+      atMs,
+      bytes: await work.readOutput(join(work.directory, entry)),
+    })),
+  );
 }
 
 async function extractFrame(
@@ -205,7 +234,16 @@ async function extractFrame(
   const trim = selected
     ? `trim=start=${ffmpegTime(selected.startMs)}:end=${ffmpegTime(selected.endMs)},`
     : "";
-  const { maxWidth, maxHeight } = settings;
+  const { maxWidth, maxHeight, maxFrames } = settings;
+  const duration = selected
+    ? selected.endMs - selected.startMs
+    : await work.durationMs();
+  const interval =
+    duration === undefined ? undefined : ffmpegTime(duration / maxFrames);
+  const sample =
+    maxFrames > 1 && interval
+      ? `select='isnan(prev_selected_t)+gte(t-prev_selected_t,${interval})',`
+      : "";
   const scale = `scale=w='min(iw,${maxWidth})':h='min(ih,${maxHeight})':force_original_aspect_ratio=decrease`;
   await work.convert(
     ["-copyts", "-start_at_zero"],
@@ -213,9 +251,9 @@ async function extractFrame(
       "-map",
       "0:V:0",
       "-vf",
-      trim + scale,
+      trim + sample + scale,
       "-frames:v",
-      "1",
+      String(maxFrames),
       "-fps_mode",
       "passthrough",
       "-enc_time_base",
@@ -225,29 +263,52 @@ async function extractFrame(
     ],
     join(work.directory, framePrefix + "%d" + pngSuffix),
   );
-  const { atMs, bytes } = await inspectFrame(work, selected);
-  // The PNG IHDR dimensions describe the actual encoded frame after scaling.
-  const dimensions = new DataView(
-    bytes.buffer,
-    bytes.byteOffset,
-    bytes.byteLength,
-  );
-  const width = dimensions.getUint32(16);
-  const height = dimensions.getUint32(20);
-  if (width * height > maxPixels) {
-    throw appError("model.input_too_large", {
-      details: { maxPixels, pixels: width * height },
-    });
-  }
-  return representation(
-    input,
-    frame,
-    { name: "frame.png", bytes, mediaType: "image/png" },
-    {
-      sourceRange: { kind: "timePoint", atMs },
-      extent: { kind: "image", width, height, frames: 1 },
+  const frames = await inspectFrames(work, selected);
+  const files = frames.map(({ atMs, bytes }, index) => {
+    // The PNG IHDR dimensions describe the actual encoded frame after scaling.
+    const dimensions = new DataView(
+      bytes.buffer,
+      bytes.byteOffset,
+      bytes.byteLength,
+    );
+    const width = dimensions.getUint32(16);
+    const height = dimensions.getUint32(20);
+    if (width * height > maxPixels) {
+      throw appError("model.input_too_large", {
+        details: { maxPixels, pixels: width * height },
+      });
+    }
+    const name = `frame-${index + 1}.png`;
+    return {
+      name,
+      material: { name, bytes, mediaType: "image/png" },
+      sourceIndices: [0],
+      coverage: {
+        sourceRange: { kind: "timePoint", atMs },
+        extent: { kind: "image", width, height, frames: 1 },
+      } satisfies RepresentationCoverage,
+    };
+  });
+  return {
+    outputs: files.map(({ name }) => name),
+    result: {
+      value: { timestampsMs: frames.map(({ atMs }) => atMs) },
+      files,
+      inputs: [
+        {
+          source: input.source,
+          delivered: [input.source],
+          role: "primary" as const,
+        },
+      ],
+      producer: {
+        kind: "transform" as const,
+        name: frame,
+        version,
+        details: { tool: "ffmpeg" },
+      },
     },
-  );
+  };
 }
 
 /** Installs local FFmpeg recipes. Binaries are resolved for each adapter set from configured paths or PATH. */
@@ -298,14 +359,18 @@ export function createMediaAdapters(
         clips[id].mediaType,
         supplies,
         priority,
+        id === video ? videoParameters : clipParameters,
       ),
       available,
       probe,
       cacheIdentity: () => mediaToolsIdentity(tools),
       prepare(input, raw, call) {
-        parseValue(clipParameters, raw, "input.invalid");
+        const withoutAudio =
+          id === video
+            ? parseValue(videoParameters, raw, "input.invalid").withoutAudio
+            : (parseValue(clipParameters, raw, "input.invalid"), false);
         return withMedia(tools, input, maxBytes, call, (work) =>
-          clip(input, work, id),
+          clip(input, work, id, withoutAudio),
         );
       },
     };

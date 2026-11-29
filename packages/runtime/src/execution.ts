@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { OperationRegistry, type OperationReport } from "./operation-state.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
   appError,
@@ -10,11 +12,11 @@ import {
   type CallScope,
   type Flow,
   type FlowEvent,
-  type Json,
 } from "@themelios/core";
 import {
   newSpanId,
   newTraceId,
+  recordOperationTerminal,
   type RuntimeDiagnostics,
   type TraceFrame,
 } from "./diagnostics.js";
@@ -27,11 +29,18 @@ export interface Closable {
 }
 
 export interface TaskHandle<T> {
+  readonly ref: string;
   readonly result: Promise<T>;
   cancel(reason?: string): void;
 }
 
 export interface Execution {
+  readonly operations: Pick<
+    OperationRegistry,
+    "list" | "read" | "wait" | "cancel"
+  >;
+  reportPartial(report: OperationReport): void;
+  status(): { readonly active: number; readonly roots: number };
   run<T>(
     name: string,
     work: (signal: AbortSignal, call: CallScope) => Promise<T>,
@@ -66,6 +75,7 @@ export interface OperationResources<S> extends ResourceContext<S> {
 }
 
 type ExecutionScope<S> = {
+  outcome: { report?: OperationReport };
   call: CallScope;
   resources: OperationResources<S>;
   active: boolean;
@@ -78,17 +88,39 @@ type FrameStore<S> = {
 };
 
 interface ActiveOperation {
+  readonly isRoot: boolean;
   name: string;
   call: CallScope;
   done: Promise<void>;
 }
 
 interface OperationLease {
+  readonly ref: string;
   call: CallScope;
   withContext<T>(work: () => T): T;
   end(error?: unknown): void;
   failure(error: unknown): AppError;
   cleanupFailed(error: AppError): void;
+}
+
+function openScopedCall(
+  name: string,
+  options: CallOptions,
+  diagnostics: RuntimeDiagnostics,
+  parent?: CallScope,
+): CallScope {
+  const budget = Math.min(options.timeoutMs ?? Infinity, parent?.remainingMs() ?? Infinity);
+  const signals = [parent?.signal, options.signal].filter((signal) => signal !== undefined);
+  const signal = signals.length ? AbortSignal.any(signals) : undefined;
+  return openCall(
+    name,
+    {
+      ...options,
+      ...(signal ? { signal } : {}),
+      ...(Number.isFinite(budget) ? { timeoutMs: budget } : {}),
+    },
+    () => diagnostics.log("warn", "observer.failed", { operation: name }),
+  );
 }
 
 async function finalizeFlow<T>(
@@ -120,11 +152,23 @@ async function finalizeFlow<T>(
 
 /** Captures resources, budget, and trace context in a single AsyncLocalStorage across async calls and streams. */
 export class SessionExecution<S> implements Execution {
+  readonly operations = new OperationRegistry();
   readonly #local = new AsyncLocalStorage<FrameStore<S>>();
   readonly #operations = new Set<ActiveOperation>();
   #closing = false;
 
   constructor(readonly getResources: () => OperationResources<S>) {}
+
+  reportPartial(report: OperationReport): void {
+    const execution = this.#local.getStore()?.execution;
+    if (execution?.active) execution.outcome.report = structuredClone(report);
+  }
+
+  status(): { active: number; roots: number } {
+    let roots = 0;
+    for (const operation of this.#operations) if (operation.isRoot) ++roots;
+    return { active: this.#operations.size, roots };
+  }
 
   current():
     | {
@@ -189,7 +233,7 @@ export class SessionExecution<S> implements Execution {
     try {
       context = this.#begin(name, options);
     } catch (error) {
-      return { result: Promise.reject(error), cancel() {} };
+      return { ref: randomUUID(), result: Promise.reject(error), cancel() {} };
     }
     const result = context
       .withContext(async () => {
@@ -210,7 +254,11 @@ export class SessionExecution<S> implements Execution {
           throw error;
         },
       );
-    return { result, cancel: (reason) => context.call.cancel(reason) };
+    return {
+      ref: context.ref,
+      result,
+      cancel: (reason) => context.call.cancel(reason),
+    };
   }
 
   flow<T>(
@@ -323,68 +371,48 @@ export class SessionExecution<S> implements Execution {
     if (!parent && this.#closing)
       throw appError("runtime.closed", { details: { state: "closing" } });
     const resources = this.currentResources() ?? this.getResources();
-    const budget = Math.min(
-      options.timeoutMs ?? Infinity,
-      parent?.call.remainingMs() ?? Infinity,
-    );
-    const signals = [parent?.call.signal, options.signal].filter(
-      (signal) => signal !== undefined,
-    );
-    const signal = signals.length ? AbortSignal.any(signals) : undefined;
-    const call = openCall(
-      name,
-      {
-        ...options,
-        ...(signal ? { signal } : {}),
-        ...(Number.isFinite(budget) ? { timeoutMs: budget } : {}),
-      },
-      () =>
-        resources.diagnostics.log("warn", "observer.failed", {
-          operation: name,
-        }),
-    );
+    const call = openScopedCall(name, options, resources.diagnostics, parent?.call);
     const parentTrace = parent?.trace ?? this.currentTrace();
+    const operationId = parent?.trace.operationId ?? randomUUID();
     const trace: TraceFrame = {
+      operationId,
       traceId: parentTrace?.traceId ?? newTraceId(),
       spanId: newSpanId(),
       ...(parentTrace ? { parentSpanId: parentTrace.spanId } : {}),
       operation: parentTrace?.operation ?? name,
     };
-    const isRoot = !parentTrace;
+    const isRoot = !parent;
     const startedAt = performance.now();
-    const execution = { call, resources, active: true };
+    const outcome =
+      (parent ? this.#local.getStore()?.execution?.outcome : undefined) ?? {};
+    const execution = { call, resources, active: true, outcome };
+    const finish = isRoot
+      ? this.operations.begin(operationId, trace.traceId, name, call)
+      : undefined;
     const context = { execution, trace };
     const release = resources.hold();
     const workDone = Promise.withResolvers<void>();
-    const item: ActiveOperation = { name, call, done: workDone.promise };
+    const item: ActiveOperation = {
+      name,
+      call,
+      isRoot,
+      done: workDone.promise,
+    };
     this.#operations.add(item);
 
     return {
+      ref: operationId,
       call,
       withContext: <T>(work: () => T) => this.#local.run(context, work),
       end: (error) => {
         try {
-          if (isRoot) {
-            const durationMs = Math.round(performance.now() - startedAt);
-            const outcome: Json = error === undefined ? "success" : "failure";
-            const code =
-              error instanceof AppError
-                ? error.code
-                : error !== undefined
-                  ? "internal.unexpected"
-                  : undefined;
-            resources.diagnostics.log(
-              error === undefined ? "info" : "warn",
-              "operation.completed",
-              {
-                stage: name,
-                durationMs,
-                outcome,
-                ...(code ? { code } : {}),
-              },
+          if (finish)
+            recordOperationTerminal(
+              resources.diagnostics,
               trace,
+              finish(error, outcome.report),
+              Math.round(performance.now() - startedAt),
             );
-          }
         } finally {
           call.close();
           execution.active = false;

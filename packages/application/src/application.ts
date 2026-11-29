@@ -313,6 +313,12 @@ export function createApplicationModule<S extends ApplicationSettings, Api>(
         materials,
         results,
         representations: content.representations,
+        ...(env.mode === "read-write" && {
+          publishRepresentation: (
+            result: import("@themelios/core").Completed,
+            call?: CallOptions,
+          ) => results.adopt(result, (_tx, saved) => saved, call),
+        }),
       };
       const promptStore = createPrompts({
         resourceRoot: definition.resourceRoot,
@@ -356,9 +362,9 @@ export function createApplicationModule<S extends ApplicationSettings, Api>(
         return task;
       };
       const prompts: ApplicationPrompts = {
-        read: (task) =>
+        read: (task, origin) =>
           env.execution.run(promptOperationIds.read, () =>
-            promptStore.read(findTask(task)),
+            promptStore.read(findTask(task), origin),
           ),
         describe: (task) =>
           env.execution.run(promptOperationIds.describe, () =>
@@ -374,6 +380,16 @@ export function createApplicationModule<S extends ApplicationSettings, Api>(
             promptStore.setOverride(findTask(task), change),
           );
         },
+        setOverrides(task, templates) {
+          assertWritable(promptOperationIds.import);
+          return env.execution.run(promptOperationIds.import, () =>
+            promptStore.setOverrides(findTask(task), templates),
+          );
+        },
+        validate: (task) =>
+          env.execution.run(promptOperationIds.validate, () =>
+            promptStore.validate(findTask(task)),
+          ),
         reset(task, part) {
           assertWritable(promptOperationIds.reset);
           return env.execution.run(promptOperationIds.reset, () =>

@@ -24,7 +24,16 @@ import {
 import { SettingFields } from "./configuration/definition.js";
 import { loadCandidate, readLayers } from "./configuration/load.js";
 import { bootstrapDiagnostics } from "./diagnostics.js";
-import { openInstanceLock } from "./lock.js";
+import {
+  inspectInstanceLock,
+  openInstanceLock,
+  type InstanceLockState,
+} from "./lock.js";
+import {
+  InstanceProfiles,
+  instanceNameSchema,
+  type InstanceLocator,
+} from "./profiles.js";
 import {
   configurationFiles,
   installationConfigurationPath,
@@ -48,17 +57,29 @@ export interface Instance<Api, S> {
   readonly root: string;
   init(): Promise<InstanceInfo>;
   locate(): Promise<InstanceInfo>;
+  inspect(): Promise<InstanceInfo & InstanceLockState>;
+  validateConfiguration(): Promise<{ valid: true }>;
   open(options?: OpenOptions): Promise<Session<Api, S>>;
 }
 
-const namePattern = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+export interface InstanceSelection {
+  instance?: string;
+  profile?: string;
+  external?: string;
+}
 
 export class Installation<Api, S> {
+  readonly profiles: InstanceProfiles<Api, S>;
+
   private constructor(
     private readonly application: ApplicationModule<Api, S>,
     private readonly configRoot: string,
     private readonly dataRoot: string,
-  ) {}
+  ) {
+    this.profiles = new InstanceProfiles(configRoot, (locator, expectedId) =>
+      this.#bind(locator, expectedId),
+    );
+  }
 
   static at<Api, S>(
     root: string,
@@ -78,17 +99,47 @@ export class Installation<Api, S> {
   }
 
   instance(name: string): Instance<Api, S> {
-    if (!namePattern.test(name))
-      throw appError("runtime.instance_name_invalid", { details: { name } });
-    return this.#at(join(this.dataRoot, name), name, true);
+    return this.#bind({ kind: "installed", name });
   }
 
   external(root: string): Instance<Api, S> {
-    const absolute = resolve(root);
-    return this.#at(absolute, basename(absolute));
+    return this.#bind({ kind: "external", root });
   }
 
-  #at(root: string, name: string, createConfigRoot = false): Instance<Api, S> {
+  /** Resolves explicit input first, then the selected profile, then the installed default. */
+  async select({
+    instance,
+    profile,
+    external,
+  }: InstanceSelection = {}): Promise<Instance<Api, S>> {
+    if (
+      [instance, profile, external].filter((value) => value !== undefined)
+        .length > 1
+    ) {
+      throw appError("runtime.instance_selection_conflict");
+    }
+    if (instance !== undefined) return this.instance(instance);
+    if (external !== undefined) return this.external(external);
+    return (await this.profiles.resolve(profile)) ?? this.instance("default");
+  }
+
+  #bind(locator: InstanceLocator, expectedId?: string): Instance<Api, S> {
+    if (locator.kind === "external") {
+      const root = resolve(locator.root);
+      return this.#at(root, basename(root), false, expectedId);
+    }
+    const { name } = locator;
+    if (!instanceNameSchema.safeParse(name).success)
+      throw appError("runtime.instance_name_invalid", { details: { name } });
+    return this.#at(join(this.dataRoot, name), name, true, expectedId);
+  }
+
+  #at(
+    root: string,
+    name: string,
+    createConfigRoot: boolean,
+    expectedId?: string,
+  ): Instance<Api, S> {
     const application = this.application;
     const paths = instancePaths(root);
     const filesFor = (info: InstanceInfo) =>
@@ -111,15 +162,45 @@ export class Installation<Api, S> {
           },
         });
       }
+      if (expectedId !== undefined && manifest.id !== expectedId) {
+        throw appError("runtime.profile_identity_mismatch", {
+          details: { path: root, expected: expectedId, actual: manifest.id },
+        });
+      }
       return { ...manifest, paths };
     };
     return {
       get root() {
         return root;
       },
-      init: () =>
-        initialize(application, this.configRoot, root, name, createConfigRoot),
+      init: async () => {
+        if (expectedId !== undefined) {
+          const { id: instanceId } = await locate();
+          throw appError("runtime.instance_exists", {
+            details: { instanceId },
+          });
+        }
+        return initialize(
+          application,
+          this.configRoot,
+          root,
+          name,
+          createConfigRoot,
+        );
+      },
       locate,
+      async inspect() {
+        return { ...(await locate()), ...(await inspectInstanceLock(paths)) };
+      },
+      async validateConfiguration() {
+        const files = filesFor(await locate());
+        loadCandidate(
+          new SettingFields(application.settings),
+          files,
+          await readLayers(files),
+        );
+        return { valid: true };
+      },
       open: (options = {}) =>
         openSession(application, locate, filesFor, options),
     };
@@ -163,7 +244,10 @@ async function readManifest(root: string): Promise<InstanceManifest> {
     );
   } catch (error) {
     if (errorCode(error) === "ENOENT")
-      throw appError("runtime.instance_not_found", { cause: error });
+      throw appError("runtime.instance_not_found", {
+        details: { path: file },
+        cause: error,
+      });
     throw appError("runtime.instance_invalid", {
       details: { path: file },
       cause: error,

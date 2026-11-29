@@ -75,6 +75,11 @@ export type ConfigurationChange = z.output<typeof configurationChangeSchema>;
 
 export interface Configuration<S> {
   snapshot(): Readonly<S>;
+  inspect(view: "active" | "prospective" | "saved"): Promise<Json>;
+  validate(): Promise<{ valid: true }>;
+  schema(): Json;
+  status(): { restartRequired: readonly string[] };
+  removeResource(path: SettingPath): Promise<ConfigurationChange>;
   describe(path?: SettingPath): readonly SettingDescription[];
   explain(path: SettingPath): SettingExplanation;
   set(path: SettingPath, value: Json): Promise<ConfigurationChange>;

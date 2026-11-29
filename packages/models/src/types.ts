@@ -31,9 +31,11 @@ import type {
   modelPartSchema,
   preparationPolicySchema,
   previewSchema,
+  rawPromptPreviewSchema,
   promptDescriptionSchema,
   promptDiffSchema,
   promptRoleSchema,
+  promptOriginSchema,
   promptTemplatesSchema,
   sourceEntrySchema,
   taskDescriptionSchema,
@@ -128,6 +130,7 @@ export interface TranscribeRequest {
   readonly audio: { readonly mediaType: string; readonly bytes: Uint8Array };
   readonly timestamps?: TranscriptionTimestamp;
   readonly language?: string;
+  readonly hint?: string;
 }
 
 export interface Transcript {
@@ -175,6 +178,7 @@ export type TaskTemplates =
       readonly system: string;
       readonly user: string;
       readonly resourceRoot?: string;
+      readonly resourceId?: string;
     }
   | { readonly inline: true; readonly system?: string; readonly user: string };
 
@@ -229,6 +233,7 @@ export interface TaskRequest<I> {
   readonly materials: readonly TaskMaterial[];
   readonly model?: string;
   readonly parameters?: ModelParameters;
+  readonly preparation?: PreparationPolicy;
 }
 
 export type PreparationPolicy = z.output<typeof preparationPolicySchema>;
@@ -241,6 +246,7 @@ export interface PreparedInput {
   readonly parts: readonly ModelPart[];
   readonly sources: SourceDirectory;
   readonly uses: readonly InputUse[];
+  readonly representationResults?: readonly Selection["ref"][];
 }
 
 export interface PreparationPreview {
@@ -274,6 +280,11 @@ export interface PreparationStore {
       options?: CallOptions,
     ): Promise<SavedRepresentation | undefined>;
   };
+  /** Publish a reusable representation and its exact input mapping in one transaction. */
+  publishRepresentation?(
+    result: Completed,
+    options?: CallOptions,
+  ): Promise<SavedResult>;
 }
 
 export interface PreparationOptions {
@@ -296,11 +307,28 @@ export interface Preparation {
     model: ModelCapabilities,
     options?: PreparationCallOptions,
   ): Promise<PreparationPreview>;
+  previewPrompt(
+    materials: readonly TaskMaterial[],
+    requirements: TaskRequirements,
+    options?: CallOptions,
+  ): Promise<PreparationPreview>;
 }
 
 export type TaskRoute = z.output<typeof taskRouteSchema>;
 
 export type Preview = z.output<typeof previewSchema>;
+export type RawPromptPreview = z.output<typeof rawPromptPreviewSchema>;
+export type PreparedTaskRequest = Omit<Preview, "pending"> & {
+  readonly parameters?: ModelParameters;
+};
+
+export interface TaskCallOptions extends CallOptions {
+  readonly captureRequest?: boolean;
+  /** Emit the actual prepared request before each provider attempt in a task flow. */
+  readonly reportRequest?: boolean;
+  /** Request buffered generation while retaining progress events in the flow. */
+  readonly streamText?: boolean;
+}
 
 export type TaskItemResult<O extends Json> =
   | { readonly ok: true; readonly result: Completed<O> }
@@ -312,12 +340,12 @@ export interface Tasks {
   run<I extends Json, O extends Json, RawI>(
     task: TaskDefinition<I, O, RawI>,
     request: TaskRequest<RawI>,
-    options?: CallOptions,
+    options?: TaskCallOptions,
   ): Promise<Completed<O>>;
   stream<I extends Json, O extends Json, RawI>(
     task: TaskDefinition<I, O, RawI>,
     request: TaskRequest<RawI>,
-    options?: CallOptions,
+    options?: TaskCallOptions,
   ): Flow<Completed<O>>;
   runMany<I extends Json, O extends Json, RawI>(
     task: TaskDefinition<I, O, RawI>,
@@ -329,9 +357,15 @@ export interface Tasks {
     request: TaskRequest<RawI>,
     options?: CallOptions,
   ): Promise<Preview>;
+  previewPrompt<I extends Json, O extends Json, RawI>(
+    task: TaskDefinition<I, O, RawI>,
+    request: TaskRequest<RawI>,
+    options?: CallOptions,
+  ): Promise<RawPromptPreview>;
 }
 
 export type PromptRole = z.output<typeof promptRoleSchema>;
+export type PromptOrigin = z.output<typeof promptOriginSchema>;
 export type PromptTemplates = z.output<typeof promptTemplatesSchema>;
 export type PromptFileInfo = PromptTemplates["files"][number];
 export type PromptDescription = z.output<typeof promptDescriptionSchema>;
@@ -346,6 +380,7 @@ export interface CompiledPrompt {
 export interface Prompts {
   read<I extends Json, O extends Json, RawI>(
     task: TaskDefinition<I, O, RawI>,
+    origin?: PromptOrigin,
   ): Promise<PromptTemplates>;
   /** Renders parsed task variables and the canonical source directory. */
   compile<I extends Json, O extends Json, RawI>(
@@ -363,6 +398,13 @@ export interface Prompts {
     task: TaskDefinition<I, O, RawI>,
     change: { readonly role: PromptRole; readonly template: string },
   ): Promise<PromptDescription>;
+  setOverrides<I extends Json, O extends Json, RawI>(
+    task: TaskDefinition<I, O, RawI>,
+    templates: Partial<Record<PromptRole, string>>,
+  ): Promise<PromptDescription>;
+  validate<I extends Json, O extends Json, RawI>(
+    task: TaskDefinition<I, O, RawI>,
+  ): Promise<PromptDescription>;
   reset<I extends Json, O extends Json, RawI>(
     task: TaskDefinition<I, O, RawI>,
     role?: PromptRole,
@@ -370,13 +412,18 @@ export interface Prompts {
 }
 
 export interface ApplicationPrompts {
-  read(taskId: string): Promise<PromptTemplates>;
+  read(taskId: string, origin?: PromptOrigin): Promise<PromptTemplates>;
   describe(taskId: string): Promise<PromptDescription>;
   diff(taskId: string): Promise<readonly PromptDiff[]>;
   setOverride(
     taskId: string,
     change: { readonly role: PromptRole; readonly template: string },
   ): Promise<PromptDescription>;
+  setOverrides(
+    taskId: string,
+    templates: Partial<Record<PromptRole, string>>,
+  ): Promise<PromptDescription>;
+  validate(taskId: string): Promise<PromptDescription>;
   reset(taskId: string, role?: PromptRole): Promise<PromptDescription>;
 }
 
@@ -397,6 +444,12 @@ export type ModelDefaults = Readonly<z.output<typeof modelDefaultsSchema>>;
 
 export interface Models {
   readonly tasks: Tasks;
+  readonly preparation: Preparation;
+  list(): readonly { name: string; binding: ModelBinding }[];
+  discover(
+    connection: string,
+    options?: CallOptions,
+  ): Promise<readonly string[]>;
   describe(binding: string): ModelBinding;
   fingerprint(binding: string): string;
   validateGeneration(request: GenerateRequest<Json>): void;

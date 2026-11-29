@@ -3,11 +3,13 @@ import {
   callOperation,
   type BinaryReadResult,
 } from "@themelios/runtime/operations";
-import type { Flow, FlowEvent } from "@themelios/core";
+import { jsonSchema, type Flow, type FlowEvent } from "@themelios/core";
+import { z } from "zod";
 import { Hono } from "hono";
+import { operationCatalog, operationContract } from "../catalog.js";
 import { resolveDirectory } from "../directory.js";
 import { localizedError, transportError } from "../errors.js";
-import { checkJsonSize, jsonText } from "../json.js";
+import { checkJsonSize, jsonText, readJson } from "../json.js";
 import { createMcpHandlerFor } from "../mcp/handler.js";
 import { RequestTracker, runProtectedHttp } from "../request.js";
 import type {
@@ -15,7 +17,11 @@ import type {
   RemoteTransportOptions,
   Translate,
 } from "../types.js";
-import { compileHttpRoutes, type HttpEnvironment } from "./routes.js";
+import {
+  compileHttpRoutes,
+  type HttpEnvironment,
+  type HttpContext,
+} from "./routes.js";
 
 export { httpRouteSpecs } from "./routes.js";
 
@@ -48,8 +54,64 @@ export function createHttpHandler<App>(
   });
 
   const routes = compileHttpRoutes(directory.values());
+  router.get("/operations", (ctx) =>
+    jsonResult(
+      { operations: operationCatalog(directory, ctx.env.operation.principal) },
+      ctx.env.operation.maxJsonBytes,
+      200,
+    ),
+  );
+  router.get("/operations/:operation", (ctx) =>
+    jsonResult(
+      operationContract(
+        directory,
+        ctx.env.operation.principal,
+        ctx.req.param("operation"),
+      ),
+      ctx.env.operation.maxJsonBytes,
+      200,
+    ),
+  );
+  const invoke = z.strictObject({
+    operation: z.string().min(1),
+    input: jsonSchema.optional(),
+  });
+  async function invokeGeneric(ctx: HttpContext, streamed: boolean) {
+    const call = ctx.env.operation;
+    const parsed = invoke.safeParse(
+      await readJson(ctx.req.raw, call.maxJsonBytes, call.options.signal!),
+    );
+    if (!parsed.success) throw transportError("transport.invalid_request");
+    const outcome = callOperation(
+      app,
+      directory,
+      parsed.data.operation,
+      parsed.data.input ?? {},
+      call,
+      {
+        accepts: streamed
+          ? ["stream", "unary", "binary-read"]
+          : ["unary", "binary-read"],
+      },
+    );
+    if (outcome.kind === "stream") {
+      ctx.env.setIdleTimeout?.(0);
+      return eventStream(
+        outcome.flow,
+        call.maxJsonBytes,
+        call.locale,
+        options.translate,
+      );
+    }
+    if (outcome.kind === "binary-read") return download(await outcome.result);
+    return jsonResult(await outcome.result, call.maxJsonBytes, 200);
+  }
+  router.post("/calls", (ctx) => invokeGeneric(ctx, false));
+  router.post("/calls/stream", (ctx) => invokeGeneric(ctx, true));
   const methods = new Set(routes.map(({ method }) => method));
-  if (methods.has("GET")) methods.add("HEAD");
+  methods.add("POST");
+  methods.add("GET");
+  methods.add("HEAD");
   if (mcpHandler)
     for (const method of ["GET", "POST", "DELETE"] as const) {
       methods.add(method);
@@ -81,10 +143,7 @@ export function createHttpHandler<App>(
       }
       const output = await outcome.result;
       if (route.status === 204) return new Response(null, { status: 204 });
-      return new Response(jsonText(output, call.maxJsonBytes), {
-        status: route.status ?? 200,
-        headers: { "content-type": "application/json; charset=utf-8" },
-      });
+      return jsonResult(output, call.maxJsonBytes, route.status ?? 200);
     });
   }
 
@@ -123,7 +182,14 @@ export function createHttpHandler<App>(
   };
 }
 
-function download({ info, body }: BinaryReadResult) {
+function jsonResult(output: unknown, limit: number, status: number) {
+  return new Response(jsonText(output, limit), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8" },
+  });
+}
+
+export function download({ info, body }: BinaryReadResult) {
   const headers = new Headers({
     "content-type": info.mediaType,
     "x-content-type-options": "nosniff",
@@ -141,7 +207,7 @@ function download({ info, body }: BinaryReadResult) {
   return new Response(body, { headers });
 }
 
-async function eventStream(
+export async function eventStream(
   flow: Flow<unknown>,
   maximum: number,
   locale: string,

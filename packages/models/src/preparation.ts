@@ -11,8 +11,10 @@ import {
   parseValue,
   readMediaBytes,
   rangeSchema,
+  selectionRangeKey,
   throwIfAborted,
   type CallOptions,
+  type ArtifactRef,
   type CallScope,
   type Completed,
   type DeliveredMedia,
@@ -24,6 +26,8 @@ import {
   type SavedResult,
   type Selection,
 } from "@themelios/core";
+import PQueue from "p-queue";
+import { withRepresentationResults } from "./preparation-result.js";
 import {
   deliveredMedia,
   modelAcceptsMedia,
@@ -78,6 +82,7 @@ interface DeliveredPart {
 
 interface Delivery {
   readonly parts: readonly DeliveredPart[];
+  readonly result?: ArtifactRef;
 }
 
 interface PendingDelivery {
@@ -163,6 +168,44 @@ export function createPreparationEngine(
     options.adapters,
     assistance?.models,
   );
+  const publications = new Map<string, PQueue>();
+
+  async function publishOnce<T>(
+    key: string,
+    signal: AbortSignal | undefined,
+    work: () => Promise<T>,
+  ): Promise<T> {
+    let queue = publications.get(key);
+    if (!queue) publications.set(key, (queue = new PQueue({ concurrency: 1 })));
+    const active = queue;
+    let started = false;
+    const stopped = Promise.withResolvers<never>();
+    const abortWaiting = () => {
+      if (started) return;
+      try {
+        throwIfAborted(signal);
+      } catch (cause) {
+        stopped.reject(cause);
+      }
+    };
+    signal?.addEventListener("abort", abortWaiting, { once: true });
+    const scheduled = active.add(() => {
+      started = true;
+      throwIfAborted(signal);
+      return work();
+    });
+    void scheduled
+      .catch(() => undefined)
+      .then(async () => {
+        await active.onIdle();
+        if (publications.get(key) === active) publications.delete(key);
+      });
+    try {
+      return await Promise.race([scheduled, stopped.promise]);
+    } finally {
+      signal?.removeEventListener("abort", abortWaiting);
+    }
+  }
 
   async function part(
     input: ResolvedMediaInput,
@@ -299,7 +342,7 @@ export function createPreparationEngine(
       remainingBytes -= partBytes(delivered.part);
       parts.push(delivered);
     }
-    return { parts };
+    return { parts, ...("ref" in result && { result: result.ref }) };
   }
 
   async function outputPart(
@@ -331,17 +374,49 @@ export function createPreparationEngine(
     call: CallOptions,
     maxBytes: number,
   ): Promise<Delivery> {
-    let { result, outputs } = await recipe.run(call);
-    if ("ref" in input.source) {
-      result = {
-        ...result,
-        representation: {
-          source: input.source,
-          recipe: recipe.id,
-          outputs: [...outputs],
-        },
+    const { source } = input;
+    const publish = options.store?.publishRepresentation;
+    async function produce() {
+      const { result, outputs } = await recipe.run(call);
+      return {
+        outputs,
+        result:
+          "ref" in source
+            ? {
+                ...result,
+                representation: {
+                  source,
+                  recipe: recipe.id,
+                  outputs: [...outputs],
+                },
+              }
+            : result,
       };
     }
+    if ("ref" in source && publish) {
+      const key = JSON.stringify([
+        source.ref,
+        selectionRangeKey(source.range),
+        recipe.id,
+      ]);
+      return publishOnce(key, call.signal, async () => {
+        const reused = await trySavedRepresentation(
+          recipe.id,
+          input,
+          call,
+          maxBytes,
+        );
+        if (reused) return reused;
+        const { result, outputs } = await produce();
+        const saved = await publish(result, call);
+        try {
+          return await readOutputs(saved, outputs, input, call, maxBytes);
+        } catch (cause) {
+          throw withRepresentationResults(cause, [saved.ref]);
+        }
+      });
+    }
+    const { result, outputs } = await produce();
     return readOutputs(result, outputs, input, call, maxBytes);
   }
 
@@ -665,6 +740,54 @@ export function createPreparationEngine(
   }
 
   const preparation: Preparation = {
+    async previewPrompt(materials, requirements, optionsForCall) {
+      const call = openCall("input.previewPrompt", optionsForCall);
+      try {
+        ensureCount(materials, requirements);
+        const entries: SourceEntry[] = [];
+        const readyParts: ModelPart[] = [];
+        const pending: PreparationPreview["pending"][number][] = [];
+        let remaining = maxMaterialBytes;
+        for (const [index, material] of materials.entries()) {
+          call.throwIfAborted("prepare");
+          const key = `S${index + 1}`;
+          const source = await readSource(material.source, key, call.signal);
+          const input = await originalInfo(source, { signal: call.signal });
+          if (!ruleFor(input.info.mediaType, requirements.inputs))
+            return unsupported(input, key, "task input media type");
+          const entry = sourceEntry(
+            input,
+            key,
+            material.role ?? "primary",
+            input.info.extent,
+          );
+          readyParts.push(sourceMarker(key));
+          if (!isTextMedia(input.info.mediaType)) {
+            entries.push({ ...entry, delivered: [] });
+            pending.push({
+              sourceKey: key,
+              action: "Choose a model to plan binary attachment delivery",
+              requiresModel: true,
+            });
+            continue;
+          }
+          const text = await part(input, { signal: call.signal }, remaining);
+          remaining -= partBytes(text);
+          readyParts.push(text);
+          entries.push({ ...entry, delivered: [deliveredMedia(input, text)] });
+        }
+        return {
+          sources: { entries: createSourceDirectory(entries).entries },
+          readyParts,
+          pending,
+        };
+      } catch (cause) {
+        call.throwIfAborted("prepare");
+        throw preparationError(cause);
+      } finally {
+        call.close();
+      }
+    },
     preview(inputMaterials, requirements, model, optionsForCall) {
       return usePlan(
         inputMaterials,
@@ -711,44 +834,55 @@ export function createPreparationEngine(
           const budget = { bytes: 0, images: 0 };
           const parts: ModelPart[] = [];
           const uses: InputUse[] = [];
-          for (const { input, entry, delivery } of planned) {
-            call.throwIfAborted("prepare");
-            const sent =
-              "parts" in delivery
-                ? delivery
-                : await delivery.materialize(
-                    { signal: call.signal },
-                    maxBytes - budget.bytes,
-                  );
-            checkParts(budget, sent.parts, model, input, entry.key, maxBytes);
-            parts.push(
-              sourceMarker(entry.key),
-              ...sent.parts.map(({ part }) => part),
-            );
-            const {
-              key,
-              mediaType,
-              name,
-              role,
-              originalExtent,
-              requestedRange,
-            } = entry;
-            uses.push({
-              key,
-              original:
-                name === undefined ? { mediaType } : { mediaType, name },
-              source: input.source,
-              delivered: sent.parts.map(({ material }) => material),
-              role,
-              coverage: {
+          const representationResults = new Set<ArtifactRef>();
+          try {
+            for (const { input, entry, delivery } of planned) {
+              call.throwIfAborted("prepare");
+              const sent =
+                "parts" in delivery
+                  ? delivery
+                  : await delivery.materialize(
+                      { signal: call.signal },
+                      maxBytes - budget.bytes,
+                    );
+              if (sent.result) representationResults.add(sent.result);
+              checkParts(budget, sent.parts, model, input, entry.key, maxBytes);
+              parts.push(
+                sourceMarker(entry.key),
+                ...sent.parts.map(({ part }) => part),
+              );
+              const {
+                key,
+                mediaType,
+                name,
+                role,
                 originalExtent,
                 requestedRange,
-                delivered: sent.parts.map(({ coverage }) => coverage),
-              },
-            });
+              } = entry;
+              uses.push({
+                key,
+                original:
+                  name === undefined ? { mediaType } : { mediaType, name },
+                source: input.source,
+                delivered: sent.parts.map(({ material }) => material),
+                role,
+                coverage: {
+                  originalExtent,
+                  requestedRange,
+                  delivered: sent.parts.map(({ coverage }) => coverage),
+                },
+              });
+            }
+            call.throwIfAborted();
+            return {
+              sources: sourceDirectoryFromInputs(uses),
+              parts,
+              uses,
+              representationResults: [...representationResults],
+            };
+          } catch (cause) {
+            throw withRepresentationResults(cause, representationResults);
           }
-          call.throwIfAborted();
-          return { sources: sourceDirectoryFromInputs(uses), parts, uses };
         },
       );
     },

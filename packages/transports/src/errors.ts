@@ -20,18 +20,18 @@ function map(status: Mapping, codes: string): void {
 }
 map(
   [400, 2],
-  "transport.invalid_request input.invalid config.invalid content.range_invalid content.selection_invalid content.schema_invalid content.media_mismatch input.invalid_source_key time.precision_unsupported model.invalid_request model.input_too_large runtime.instance_name_invalid",
+  "transport.invalid_request input.invalid config.invalid content.range_invalid content.selection_invalid content.schema_invalid content.media_mismatch input.invalid_source_key time.precision_unsupported model.invalid_request model.input_too_large runtime.instance_name_invalid runtime.instance_selection_conflict",
 );
 map([401, 3], "transport.auth_required");
 map([403, 3], "transport.access_denied runtime.read_only");
 map(
   [404, 4],
-  "transport.not_found runtime.instance_not_found config.unknown_setting content.not_found content.output_not_found model.binding_not_found tasks.not_found",
+  "transport.not_found runtime.instance_not_found runtime.profile_not_found config.unknown_setting content.not_found content.output_not_found model.binding_not_found tasks.not_found",
 );
 map([409, 5], "runtime.instance_exists storage.already_exists");
 map(
   [409, 5],
-  "runtime.instance_busy runtime.instance_not_empty runtime.application_mismatch runtime.format_mismatch storage.format_mismatch call.invalid_state call.stream_consumed time.domain_conflict",
+  "runtime.instance_busy runtime.instance_not_empty runtime.application_mismatch runtime.format_mismatch runtime.profile_exists runtime.profile_identity_mismatch runtime.profile_busy storage.format_mismatch call.invalid_state call.stream_consumed time.domain_conflict",
 );
 map([410, 4], "storage.history_unavailable");
 map(

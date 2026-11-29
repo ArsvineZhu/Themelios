@@ -42,6 +42,7 @@ import {
   modelNameSchema,
   mimePatternSchema,
   modelParametersSchema,
+  preparationPolicySchema,
 } from "./schema.js";
 import {
   defineTask,
@@ -50,11 +51,13 @@ import {
   presentTask,
 } from "./task-definition.js";
 import { createTasks } from "./task-execution.js";
+import { discoverConnection } from "./discovery.js";
 import type {
   GenerationCallOptions,
   GenerateRequest,
   Models,
   ModelsOptions,
+  Preparation,
   Tasks,
 } from "./types.js";
 
@@ -68,9 +71,11 @@ export {
 };
 export {
   previewSchema,
+  rawPromptPreviewSchema,
   promptDescriptionSchema,
   promptDiffSchema,
   promptRoleSchema,
+  promptOriginSchema,
   promptTemplatesSchema,
   sourceDirectoryFromInputs,
   taskDescriptionSchema,
@@ -86,6 +91,7 @@ export {
   modelNameSchema,
   modelParametersSchema,
   mimePatternSchema,
+  preparationPolicySchema,
   providerOutputSchema,
   createPreparation,
   createPrompts,
@@ -153,6 +159,7 @@ export function createModels(
       : parseValue(modelAttemptsSchema, options.maxAttempts, "input.invalid");
   let closing: Promise<void> | undefined;
   let defaultTasks: Tasks | undefined;
+  let defaultPreparation: Preparation | undefined;
   const soleBinding = bound.size === 1 ? bound.keys().next().value : undefined;
   const routes = configuration.tasks;
   const configuredRoute = (id: string) =>
@@ -161,27 +168,31 @@ export function createModels(
     configuredRoute(id) ??
     (soleBinding === undefined ? undefined : { model: soleBinding });
 
-  function taskExecutor() {
-    const prompts =
+  let promptStore: ReturnType<typeof createPrompts> | undefined;
+  const prompts = () =>
+    (promptStore ??=
       options.prompts ??
       createPrompts(
         options.resourceRoot === undefined
           ? {}
           : { resourceRoot: options.resourceRoot },
-      );
-    const preparation = createPreparationEngine(
+      ));
+  function taskPreparer() {
+    return (defaultPreparation ??= createPreparationEngine(
       {
         ...options.preparation,
         ...(options.adapters === undefined
           ? {}
           : { adapters: options.adapters }),
       },
-      { models, prompts, taskRoute },
-    );
+      { models, prompts: prompts(), taskRoute },
+    ));
+  }
+  function taskExecutor() {
     return createTasks({
       models,
-      prompts,
-      preparation,
+      prompts: prompts(),
+      preparation: taskPreparer(),
       taskRoute,
       defaults,
       ...(options.diagnostics === undefined
@@ -194,7 +205,31 @@ export function createModels(
     get tasks() {
       return (defaultTasks ??= taskExecutor());
     },
+    get preparation() {
+      return taskPreparer();
+    },
     describe,
+    list: () =>
+      [...bound].map(([name, value]) => ({
+        name,
+        binding: structuredClone(value.binding),
+      })),
+    discover(name, options) {
+      const connection = Object.hasOwn(configuration.connections, name)
+        ? configuration.connections[name]
+        : undefined;
+      if (!connection)
+        throw appError("model.connection_not_found", {
+          details: { connection: name },
+        });
+      return calls.run(
+        "models.discover",
+        { binding: name, connection: name, providerModel: "" },
+        options,
+        (call) =>
+          discoverConnection(name, connection, fetch, resolveCredential, call),
+      );
+    },
     validateGeneration(request) {
       calls.assertOpen();
       validateGeneration(binding(request.model), request);

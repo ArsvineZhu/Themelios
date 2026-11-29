@@ -12,6 +12,7 @@ import {
   modelNameSchema,
   previewSchema,
   promptRoleSchema,
+  promptOriginSchema,
   promptTemplatesSchema,
   promptDescriptionSchema,
   promptDiffSchema,
@@ -95,6 +96,8 @@ export const promptOperationIds = {
   diff: "prompts.diff",
   setOverride: "prompts.setOverride",
   reset: "prompts.reset",
+  validate: "prompts.validate",
+  import: "prompts.import",
 } as const;
 
 const emptySchema = z.strictObject({});
@@ -259,7 +262,7 @@ export function taskOperations<
       id: promptOperationIds.read,
       description: "Read the active system and user templates.",
       permission: standardPermission.read,
-      input: taskIdSchema,
+      input: taskIdSchema.extend({ origin: promptOriginSchema.optional() }),
       output: promptTemplatesSchema,
       mcp: { expose: false, readOnlyHint: true },
       http: [
@@ -269,7 +272,7 @@ export function taskOperations<
           paramMap: { id: "task" },
         },
       ],
-      execute: (app, { task }) => app.prompts.read(task),
+      execute: (app, { task, origin }) => app.prompts.read(task, origin),
     }),
     defineOperation<App>()({
       id: promptOperationIds.describe,
@@ -323,6 +326,52 @@ export function taskOperations<
       ],
       execute: (app, { task, role, template }) =>
         app.prompts.setOverride(task, { role, template }),
+    }),
+    defineOperation<App>()({
+      id: promptOperationIds.validate,
+      description:
+        "Validate the active prompt templates without sending a request to the model.",
+      permission: standardPermission.read,
+      input: taskIdSchema,
+      output: promptDescriptionSchema,
+      http: [
+        {
+          method: "GET",
+          path: "/tasks/:id/prompts/validate",
+          paramMap: { id: "task" },
+        },
+      ],
+      execute: (app, { task }) => app.prompts.validate(task),
+    }),
+    defineOperation<App>()({
+      id: promptOperationIds.import,
+      description: "Validate and import a set of prompt templates together.",
+      permission: standardPermission.admin,
+      input: taskIdSchema.extend({
+        templates: z.strictObject({
+          system: z.string().optional(),
+          user: z.string().optional(),
+        }),
+      }),
+      output: promptDescriptionSchema,
+      mcp: { expose: false },
+      http: [
+        {
+          method: "POST",
+          path: "/tasks/:id/prompts/import",
+          paramMap: { id: "task" },
+          mergeParamsIntoBody: true,
+        },
+      ],
+      execute: (app, { task, templates }) =>
+        app.prompts.setOverrides(
+          task,
+          Object.fromEntries(
+            Object.entries(templates).filter(
+              (entry): entry is [string, string] => entry[1] !== undefined,
+            ),
+          ),
+        ),
     }),
     defineOperation<App>()({
       id: promptOperationIds.reset,

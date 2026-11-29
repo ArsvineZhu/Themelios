@@ -7,6 +7,7 @@ import type {
 import { z } from "zod";
 import { startGrpcServer } from "./grpc/index.js";
 import { createHttpHandler } from "./http/server.js";
+import { openLocalControl, type LocalControlOptions } from "./local/server.js";
 import { serveMcpStdio } from "./mcp/server.js";
 import type {
   GrpcListener,
@@ -24,6 +25,7 @@ export const httpIdleTimeoutSecondsSchema = z
 
 export interface ApplicationListeners<App> {
   signal?: AbortSignal;
+  local?: LocalControlOptions<App>;
   http?: {
     address: { host: string; port: number };
     options: RemoteTransportOptions<App>;
@@ -92,6 +94,7 @@ async function* openListeners<App, S>(
     session.localize(key, params, locale);
   const locale = () => session.locale;
   const defaults = { translate, locale, languages: session.languages };
+  if (options.local) yield await openLocalControl(session, options.local);
   if (options.stdio) {
     const stdio = await serveMcpStdio(session.api, {
       translate,

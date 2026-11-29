@@ -200,17 +200,24 @@ export function createRepresentationRouting(
     model: ModelCapabilities,
     rule: NonNullable<PreparationPolicy["representations"]>[number],
   ): Promise<Route> {
-    const adapter = byId.get(rule.recipe);
-    if (
-      !adapter ||
-      !supports(adapter, input.info.mediaType, alternatives, model)
-    ) {
-      return unsupported(input, key, rule.recipe);
+    const missing = new Set<string>();
+    for (const { recipe, parameters } of [rule, ...(rule.alternatives ?? [])]) {
+      const adapter = byId.get(recipe);
+      if (
+        !adapter ||
+        !supports(adapter, input.info.mediaType, alternatives, model)
+      )
+        continue;
+      const availability = await adapter.available();
+      if (availability.available)
+        return transform(adapter, input, model, parameters);
+      for (const problem of availability.missing) missing.add(problem);
     }
-    const availability = await adapter.available();
-    if (!availability.available)
-      return unsupported(input, key, availability.missing.join(", "));
-    return transform(adapter, input, model, rule.parameters);
+    return unsupported(
+      input,
+      key,
+      missing.size ? [...missing].join(", ") : rule.recipe,
+    );
   }
 
   async function installedRoute(

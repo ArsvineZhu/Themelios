@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { collectContent, verifyContent } from "@themelios/content";
 import { appError, throwIfAborted } from "@themelios/core";
-import { Installation, withOfflineInstance } from "@themelios/runtime";
+import { withOfflineInstance } from "@themelios/runtime";
 import {
   backupStorage,
   Cas,
@@ -14,16 +14,12 @@ import type { OfflineRequest } from "@themelios/transports";
 import type { createWorkbench } from "./definition.js";
 
 export function maintain(
-  installationRoot: string,
   request: OfflineRequest,
   application: Awaited<ReturnType<typeof createWorkbench>>,
 ) {
-  const root = request.installation ?? installationRoot;
-  const installation = Installation.at(root, application);
-  const instance = installation.instance(request.instance);
+  const { instance, installationConfigPath } = request;
   const formatId = application.formatId;
   const applicationId = application.id;
-  const installationConfigPath = installation.configurationPath;
   const signalOptions = request.signal ? { signal: request.signal } : {};
   throwIfAborted(request.signal);
   if (request.action === "restore") {

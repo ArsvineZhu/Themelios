@@ -35,7 +35,10 @@ test("multi-domain time values validate precision, ordering, and 3-valued range 
   const u0 = utcPoint("2026-01-01T00:00:00.000Z");
   const u1 = utcPoint("2026-01-01T00:00:05.000Z");
   expect(pointToUtcIso(u0)).toBe("2026-01-01T00:00:00.000Z");
-  const outOfCalendar = { domain: "utc", ticks: "9000000000000000" };
+  const justBeforeEpoch = utcPoint("1969-12-31T23:59:59.999999Z");
+  expect(justBeforeEpoch.ticks).toBe("-1");
+  expect(pointToUtcIso(justBeforeEpoch)).toBe("1969-12-31T23:59:59.999999Z");
+  const outOfCalendar = { domain: "utc", ticks: "9000000000000000000" };
   expect(() => pointToUtcIso(outOfCalendar)).toThrow(
     expect.objectContaining({ code: "time.invalid" }),
   );
@@ -97,6 +100,11 @@ test("multi-domain time values validate precision, ordering, and 3-valued range 
   expect(matchRange(uncertainOverlap, query, "linear")).toBe("unknown");
   expect(matchRange(uncertainContained, query, "linear")).toBe("matches");
   expect(matchRange(durationDisjoint, query, "linear")).toBe("no_match");
+  expect(matchRange({ kind: "instant", at: storyB }, query, "linear")).toBe("no_match");
+  expect(matchRange({
+    ...durationDisjoint,
+    end: { kind: "known", point: storyA },
+  }, query, "linear")).toBe("no_match");
   expect(matchRange({ kind: "unknown" }, query, "linear")).toBe("unknown");
   expect(
     matchRange(

@@ -1,7 +1,12 @@
-import { readFile, rm } from "node:fs/promises";
+import { access, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import writeAtomic from "write-file-atomic";
-import { appError, throwIfAborted, type Json } from "@themelios/core";
+import {
+  appError,
+  errorCode,
+  throwIfAborted,
+  type Json,
+} from "@themelios/core";
 import { tryExclusiveFileLock } from "@themelios/core/files";
 import { z } from "zod";
 import type { InstancePaths } from "./paths.js";
@@ -21,6 +26,34 @@ const ownerSchema = z.object({
   startedAt: z.iso.datetime(),
   endpoints: endpointsSchema.optional(),
 });
+
+export async function inspectInstanceLock(paths: InstancePaths) {
+  const path = join(paths.run, "instance.lock");
+  try {
+    await access(path);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return { occupied: false as const };
+    throw error;
+  }
+  const release = tryExclusiveFileLock(path);
+  if (release) {
+    release();
+    return { occupied: false as const };
+  }
+  // The lock is authoritative even during publication of the owner metadata.
+  const owner = await readOwner(join(paths.run, "owner.json"));
+  return { occupied: true as const, ...(owner ? { owner } : {}) };
+}
+
+async function readOwner(path: string) {
+  try {
+    return ownerSchema.safeParse(JSON.parse(await readFile(path, "utf8"))).data;
+  } catch {
+    return undefined;
+  }
+}
+
+export type InstanceLockState = Awaited<ReturnType<typeof inspectInstanceLock>>;
 
 export interface OwnedLock {
   setEndpoints(endpoints: Endpoints): Promise<void>;
@@ -43,14 +76,7 @@ export async function openInstanceLock(
     throw appError("runtime.lock_failed", { details: { path }, cause });
   }
   if (!releaseHandle) {
-    let owner: z.infer<typeof ownerSchema> | undefined;
-    try {
-      owner = ownerSchema.safeParse(
-        JSON.parse(await readFile(ownerPath, "utf8")),
-      ).data;
-    } catch {
-      /* The OS lock is authoritative even before owner.json is written. */
-    }
+    const owner = await readOwner(ownerPath);
     throw appError("runtime.instance_busy", {
       details: {
         ...(instanceId ? { instanceId } : {}),

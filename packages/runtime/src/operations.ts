@@ -413,3 +413,8 @@ export function configurationOperations<
     }),
   ];
 }
+export {
+  runtimeOperationStateSchema,
+  type RuntimeOperationState,
+  type OperationReport,
+} from "./operation-state.js";

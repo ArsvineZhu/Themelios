@@ -15,8 +15,9 @@ import {
 import type { Diagnostics } from "@themelios/runtime/diagnostics";
 import PQueue from "p-queue";
 import { providerOutputSchema } from "./generation.js";
+import { withRepresentationResults } from "./preparation-result.js";
 import { mergeModelParameters } from "./providers.js";
-import { outputSchema } from "./schema.js";
+import { outputSchema, preparationPolicySchema } from "./schema.js";
 import { inputVariables, messagesWithParts } from "./task-definition.js";
 import type {
   CompiledPrompt,
@@ -29,14 +30,18 @@ import type {
   Models,
   Preparation,
   PreparedInput,
+  PreparedTaskRequest,
+  PreparationPolicy,
   Preview,
   Prompts,
   SourceEntries,
   TaskDefinition,
+  TaskCallOptions,
   TaskItemResult,
   TaskRequest,
   TaskRoute,
   Tasks,
+  RawPromptPreview,
 } from "./types.js";
 
 interface TaskExecutionOptions {
@@ -80,6 +85,7 @@ interface TaskInvocation<I extends Json> {
   readonly variables: I;
   readonly materials: TaskRequest<Json>["materials"];
   readonly parameters: ModelParameters | undefined;
+  readonly preparation: PreparationPolicy | undefined;
 }
 
 export function taskGenerationInputs<I extends Json, O extends Json, RawI>(
@@ -110,6 +116,19 @@ function taskInvocation<I extends Json, O extends Json, RawI>(
         ? [...new Set([model, ...(route?.fallback ?? [])])]
         : [model],
     materials: request.materials,
+    preparation:
+      request.preparation === undefined
+        ? route?.preparation
+        : preparationPolicySchema.parse({
+            representations: [
+              ...(request.preparation.representations ?? []),
+              ...(route?.preparation?.representations ?? []),
+            ],
+            models: [
+              ...(request.preparation.models ?? []),
+              ...(route?.preparation?.models ?? []),
+            ],
+          }),
     ...taskGenerationInputs(task, request, route),
   };
 }
@@ -148,6 +167,8 @@ export function taskProducer<O extends Json>(
   output: GenerateRequest<O>["output"],
   prompt: CompiledPrompt,
   generated: Generated<O>,
+  request?: PreparedTaskRequest,
+  representationResults?: readonly string[],
 ): Producer {
   return {
     kind: "model",
@@ -156,9 +177,68 @@ export function taskProducer<O extends Json>(
       ...generated.model,
       ...(generated.usage === undefined ? {} : { usage: generated.usage }),
       prompts: prompt.files.map(({ role, source }) => ({ role, source })),
+      ...(request === undefined ? {} : { request }),
+      ...(representationResults?.length
+        ? { representationResults: [...representationResults] }
+        : {}),
       ...(output.kind === "text"
         ? {}
         : { schema: providerOutputSchema(output.schema) }),
+    }),
+  };
+}
+
+function messageFacts(
+  messages: GenerateRequest<Json>["messages"],
+): Preview["messages"] {
+  return messages.map(({ role, parts }) => ({
+    role,
+    parts: parts.map((part) =>
+      part.kind === "text"
+        ? part
+        : {
+            kind: "media" as const,
+            mediaType: part.mediaType,
+            sizeBytes: part.bytes.byteLength,
+            ...(part.name === undefined ? {} : { name: part.name }),
+          },
+    ),
+  }));
+}
+
+function requestView<O extends Json>(
+  request: GenerateRequest<O>,
+  sources: SourceEntries,
+): PreparedTaskRequest {
+  const { model, output, parameters } = request;
+  return {
+    model,
+    messages: messageFacts(request.messages),
+    sources,
+    ...(parameters === undefined ? {} : { parameters }),
+    ...(output.kind === "text"
+      ? {}
+      : {
+          taskSchema: outputSchema(output.schema),
+          sentSchema: providerOutputSchema(output.schema),
+        }),
+  };
+}
+
+function observedRequest<O extends Json>(
+  request: GenerateRequest<O>,
+  sources: SourceEntries,
+  options?: TaskCallOptions,
+): { saved?: PreparedTaskRequest; event?: StreamUpdate } {
+  if (!options?.captureRequest && !options?.reportRequest) return {};
+  const facts = requestView(request, sources);
+  return {
+    ...(options.captureRequest && { saved: facts }),
+    ...(options.reportRequest && {
+      event: {
+        type: "progress",
+        progress: { stage: "model.request", details: parseJson(facts) },
+      },
     }),
   };
 }
@@ -189,9 +269,9 @@ export function createTasks(resources: TaskExecutionOptions): Tasks {
       models.describe(model).capabilities,
       {
         signal: call.signal,
-        ...(work.route?.preparation === undefined
+        ...(work.preparation === undefined
           ? {}
-          : { preparation: work.route.preparation }),
+          : { preparation: work.preparation }),
         onProgress: call.progress,
       },
     ] as const;
@@ -221,6 +301,7 @@ export function createTasks(resources: TaskExecutionOptions): Tasks {
     variables: I,
     prompt: CompiledPrompt,
     generated: Generated<O>,
+    request?: PreparedTaskRequest,
   ): Completed<O> {
     const issues =
       task.validateOutput?.(generated.value, prepared.sources, variables) ?? [];
@@ -235,7 +316,14 @@ export function createTasks(resources: TaskExecutionOptions): Tasks {
       value: generated.value,
       inputs: prepared.uses,
       files: [],
-      producer: taskProducer(task.id, task.output, prompt, generated),
+      producer: taskProducer(
+        task.id,
+        task.output,
+        prompt,
+        generated,
+        request,
+        prepared.representationResults,
+      ),
     };
   }
 
@@ -254,11 +342,67 @@ export function createTasks(resources: TaskExecutionOptions): Tasks {
     throw appError("model.incomplete", { details: { binding: request.model } });
   }
 
+  async function* executeBinding<I extends Json, O extends Json, RawI>(
+    task: TaskDefinition<I, O, RawI>,
+    work: TaskInvocation<I>,
+    model: string,
+    index: number,
+    state: {
+      call: CallScope;
+      stream: boolean;
+      options: TaskCallOptions | undefined;
+      representations: Set<string>;
+    },
+  ): AsyncGenerator<StreamUpdate, Completed<O> | undefined> {
+    const { call, stream, options, representations } = state;
+    const { inputArgs, compile } = attempt(task, work, model, call);
+    const prepared = await runSpan("input.prepare", () =>
+      preparation.prepare(...inputArgs),
+    );
+    for (const ref of prepared.representationResults ?? [])
+      representations.add(ref);
+    const { request, prompt } = await compile(prepared);
+    const observed = observedRequest(request, prepared.sources, options);
+    if (observed.event) yield observed.event;
+    const generation = taskGenerationOptions(work.route, {
+      signal: call.signal,
+      ...(stream ? {} : { onProgress: call.progress }),
+      timeoutMs: call.remainingMs(),
+    });
+    let result: Generated<O>;
+    let outputStarted = false;
+    try {
+      result = yield* generateAttempt(request, generation, stream, () => {
+        outputStarted = true;
+      });
+    } catch (cause) {
+      yield {
+        type: "progress",
+        progress: fallbackProgress(
+          cause,
+          call,
+          index + 1,
+          work.bindings.length,
+          outputStarted,
+        ),
+      };
+      return;
+    }
+    return complete(
+      task,
+      prepared,
+      work.variables,
+      prompt,
+      result,
+      observed.saved,
+    );
+  }
+
   function execute<I extends Json, O extends Json, RawI>(
     task: TaskDefinition<I, O, RawI>,
     request: TaskRequest<RawI>,
     stream: boolean,
-    options?: CallOptions,
+    options?: TaskCallOptions,
   ) {
     parseJson(request.variables);
     const snapshot = structuredClone(request);
@@ -268,44 +412,21 @@ export function createTasks(resources: TaskExecutionOptions): Tasks {
         if (stream)
           yield { type: "progress", progress: { stage: "prepare" } } as const;
         const work = taskInvocation(task, snapshot, taskRoute(task.id));
-        for (const [index, model] of work.bindings.entries()) {
-          const { inputArgs, compile } = attempt(task, work, model, call);
-          const prepared = await runSpan("input.prepare", () =>
-            preparation.prepare(...inputArgs),
-          );
-          const { request, prompt } = await compile(prepared);
-          const generation = taskGenerationOptions(work.route, {
-            signal: call.signal,
-            ...(stream ? {} : { onProgress: call.progress }),
-            timeoutMs: call.remainingMs(),
-          });
-          let generated: Generated<O>;
-          let outputStarted = false;
-          try {
-            generated = yield* generateAttempt(
-              request,
-              generation,
+        const representations = new Set<string>();
+        try {
+          for (const [index, model] of work.bindings.entries()) {
+            const completed = yield* executeBinding(task, work, model, index, {
+              call,
               stream,
-              () => {
-                outputStarted = true;
-              },
-            );
-          } catch (error) {
-            yield {
-              type: "progress",
-              progress: fallbackProgress(
-                error,
-                call,
-                index + 1,
-                work.bindings.length,
-                outputStarted,
-              ),
-            } as const;
-            continue;
+              options,
+              representations,
+            });
+            if (completed) return completed;
           }
-          return complete(task, prepared, work.variables, prompt, generated);
+          throw appError("model.incomplete", { details: { task: task.id } });
+        } catch (cause) {
+          throw withRepresentationResults(cause, representations);
         }
-        throw appError("model.incomplete", { details: { task: task.id } });
       },
       budget(task.id, options),
     );
@@ -314,7 +435,7 @@ export function createTasks(resources: TaskExecutionOptions): Tasks {
   async function run<I extends Json, O extends Json, RawI>(
     task: TaskDefinition<I, O, RawI>,
     request: TaskRequest<RawI>,
-    options?: CallOptions,
+    options?: TaskCallOptions,
   ): Promise<Completed<O>> {
     for await (const event of execute(task, request, false, options))
       if (event.type === "result") return event.value;
@@ -326,7 +447,7 @@ export function createTasks(resources: TaskExecutionOptions): Tasks {
     timeoutMs,
     run,
     stream(task, request, options) {
-      return execute(task, request, true, options);
+      return execute(task, request, options?.streamText ?? true, options);
     },
     async runMany<I extends Json, O extends Json, RawI>(
       task: TaskDefinition<I, O, RawI>,
@@ -381,30 +502,45 @@ export function createTasks(resources: TaskExecutionOptions): Tasks {
           parts: plan.readyParts,
         });
         if (!plan.pending.length) models.validateGeneration(generation);
+        const { parameters: _parameters, ...preview } = requestView(
+          generation,
+          plan.sources,
+        );
+        return { ...preview, pending: plan.pending } satisfies Preview;
+      } finally {
+        call.close();
+      }
+    },
+    async previewPrompt(task, request, options) {
+      const call = openCall(
+        task.id + ".previewPrompt",
+        budget(task.id, options),
+      );
+      try {
+        const captured = structuredClone(request);
+        const variables = inputVariables(
+          task,
+          captured.variables,
+          taskRoute(task.id)?.variables,
+        );
+        const plan = await runSpan("input.plan", () =>
+          preparation.previewPrompt(captured.materials, task.requirements, {
+            signal: call.signal,
+          }),
+        );
+        const prompt = await runSpan("prompt.render", () =>
+          prompts.compile(task, variables, plan.sources),
+        );
+        call.throwIfAborted("prompt");
         return {
-          model,
-          messages: generation.messages.map(({ role, parts }) => ({
-            role,
-            parts: parts.map((part) =>
-              part.kind === "text"
-                ? part
-                : {
-                    kind: "media" as const,
-                    mediaType: part.mediaType,
-                    sizeBytes: part.bytes.byteLength,
-                    ...(part.name === undefined ? {} : { name: part.name }),
-                  },
-            ),
-          })),
+          mode: "prompt",
+          messages: messageFacts(messagesWithParts(prompt, plan.readyParts)),
           sources: plan.sources,
           pending: plan.pending,
-          ...(task.output.kind === "text"
-            ? {}
-            : {
-                taskSchema: outputSchema(task.output.schema),
-                sentSchema: providerOutputSchema(task.output.schema),
-              }),
-        } satisfies Preview;
+          ...(task.output.kind === "json" && {
+            taskSchema: outputSchema(task.output.schema),
+          }),
+        } satisfies RawPromptPreview;
       } finally {
         call.close();
       }

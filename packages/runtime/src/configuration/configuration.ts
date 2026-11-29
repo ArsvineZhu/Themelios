@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import writeAtomic from "write-file-atomic";
+import { tryExclusiveFileLock } from "@themelios/core/files";
 import {
   appError,
   AppError,
@@ -24,10 +25,41 @@ import {
   readLayers,
 } from "./load.js";
 import { SettingFields } from "./definition.js";
-import { at, leafPaths, pathParts, setAt } from "./path.js";
+import { redactDiagnostics } from "../diagnostics.js";
+import { at, isObject, leafPaths, pathParts, setAt } from "./path.js";
 
-type ManagedEdit = { path: string; value: Json | undefined };
+type ManagedEdit = {
+  path: string;
+  value: Json | undefined;
+  removeResource?: boolean;
+};
 
+function editOwner(
+  edit: ManagedEdit,
+  layers: Candidate<unknown>["layers"],
+  parts: string[],
+) {
+  if (!edit.removeResource) return "managed" as const;
+  const declared = configurationFileLayers.filter(
+    (layer) => at(layers[layer], parts) !== undefined,
+  );
+  if (declared.length !== 1) {
+    throw appError(
+      declared.length
+        ? "config.resource_multiple_layers"
+        : "config.unknown_setting",
+      {
+        details: { path: edit.path, layers: [...declared] },
+      },
+    );
+  }
+  const layer = declared[0]!;
+  if (!isObject(at(layers[layer], parts)))
+    throw appError("config.resource_expected", {
+      details: { path: edit.path },
+    });
+  return layer;
+}
 export class ActiveConfiguration<S> implements Configuration<S> {
   #desired: Candidate<S>;
   #active: Candidate<S>;
@@ -49,6 +81,33 @@ export class ActiveConfiguration<S> implements Configuration<S> {
 
   snapshot(): Readonly<S> {
     return this.current() ?? this.#active.value;
+  }
+
+  async inspect(view: "active" | "prospective" | "saved"): Promise<Json> {
+    if (view === "active") return redactDiagnostics(asJson(this.snapshot()));
+    const layers = await readLayers(this.files);
+    return redactDiagnostics(
+      view === "saved"
+        ? asJson(layers)
+        : asJson(loadCandidate(this.fields, this.files, layers).value),
+    );
+  }
+
+  async validate() {
+    loadCandidate(this.fields, this.files, await readLayers(this.files));
+    return { valid: true as const };
+  }
+
+  removeResource(path: string): Promise<ConfigurationChange> {
+    return this.#enqueue({ path, value: undefined, removeResource: true });
+  }
+
+  schema(): Json {
+    return this.fields.definition.jsonSchema();
+  }
+
+  status(): { restartRequired: readonly string[] } {
+    return { restartRequired: [...this.#pending] };
   }
 
   describe(path?: string) {
@@ -116,21 +175,28 @@ export class ActiveConfiguration<S> implements Configuration<S> {
 
   async #readDesired(edit?: ManagedEdit) {
     const layers = await readLayers(this.files);
-    const previousManaged = edit ? structuredClone(layers.managed) : undefined;
+    const previousLayers = edit ? structuredClone(layers) : undefined;
+    let editedLayer: "managed" | "instance" | "installation" = "managed";
     if (edit) {
       const fields = this.fields.describeFields(edit.path);
-      if (
-        fields.every((field) => !field.metadata.scopes.includes("instance"))
-      ) {
-        this.fields.validatePath(pathParts(edit.path), "instance");
+      const parts = pathParts(edit.path);
+      editedLayer = editOwner(edit, layers, parts);
+      const scope =
+        editedLayer === "installation" ? "installation" : "instance";
+      if (fields.every((field) => !field.metadata.scopes.includes(scope))) {
+        this.fields.validatePath(parts, scope);
       }
-      editLayer(layers.managed, pathParts(edit.path), edit.value);
+      editLayer(layers[editedLayer], parts, edit.value);
     }
     const desired = loadCandidate(this.fields, this.files, layers);
     const changed = this.#changed(this.#desired.value, desired.value);
-    return { desired, changed, previousManaged };
+    return {
+      desired,
+      changed,
+      editedLayer,
+      previousEdited: previousLayers?.[editedLayer],
+    };
   }
-
   #effective(desired: Candidate<S>): Candidate<S> {
     const deferred = this.#changed(this.#active.value, desired.value)
       .map(pathParts)
@@ -155,7 +221,34 @@ export class ActiveConfiguration<S> implements Configuration<S> {
   }
 
   async #update(edit?: ManagedEdit): Promise<ConfigurationChange> {
-    const { desired, changed, previousManaged } = await this.#readDesired(edit);
+    let candidate = await this.#readDesired(edit);
+    let release: (() => void) | undefined;
+    if (candidate.editedLayer === "installation") {
+      release = tryExclusiveFileLock(this.files.installation + ".lock");
+      if (!release) throw appError("config.busy", { retryable: true });
+    }
+    try {
+      if (release) candidate = await this.#readDesired(edit);
+      return await this.#apply(candidate, edit);
+    } finally {
+      release?.();
+    }
+  }
+
+  async #apply(
+    {
+      desired,
+      changed,
+      editedLayer,
+      previousEdited,
+    }: {
+      desired: Candidate<S>;
+      changed: string[];
+      editedLayer: "managed" | "instance" | "installation";
+      previousEdited: Candidate<S>["layers"]["managed"] | undefined;
+    },
+    edit?: ManagedEdit,
+  ): Promise<ConfigurationChange> {
     const active = this.#effective(desired);
     const applied = this.#changed(this.#active.value, active.value);
     const pending = new Set(this.#changed(active.value, desired.value));
@@ -163,17 +256,20 @@ export class ActiveConfiguration<S> implements Configuration<S> {
       ? await this.prepare(active.value)
       : undefined;
     try {
-      if (edit && !isDeepStrictEqual(previousManaged, desired.layers.managed)) {
+      if (
+        edit &&
+        !isDeepStrictEqual(previousEdited, desired.layers[editedLayer])
+      ) {
         await writeAtomic(
-          this.files.managed,
-          Bun.TOML.stringify(desired.layers.managed),
+          this.files[editedLayer],
+          Bun.TOML.stringify(desired.layers[editedLayer]),
         );
       }
     } catch (error) {
       await prepared?.discard();
       throw appError("config.write_failed", {
         details: {
-          file: this.files.managed,
+          file: this.files[editedLayer],
           reason: errorCode(error) ?? "write_failed",
         },
         cause: error,

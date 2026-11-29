@@ -2,9 +2,11 @@ import { randomBytes } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { finished } from "node:stream/promises";
-import { AppError, type Json } from "@themelios/core";
+import { AppError, parseJson, type Json } from "@themelios/core";
 import pino from "pino";
 import { createStream } from "rotating-file-stream";
+import type { RuntimeOperationState } from "./operation-state.js";
+import { runtimeLogFilename } from "./diagnostic-reading.js";
 import type { RuntimeSettings } from "./settings.js";
 
 export interface LogFields {
@@ -12,6 +14,7 @@ export interface LogFields {
 }
 
 export interface TraceFrame {
+  readonly operationId?: string;
   readonly traceId: string;
   readonly spanId: string;
   readonly parentSpanId?: string;
@@ -63,6 +66,32 @@ export interface Diagnostics {
   recordNetworkBytes?(direction: "sent" | "received", size: number): void;
 }
 
+/** Records one terminal event for the complete operation and its actual outcome. */
+export function recordOperationTerminal(
+  diagnostics: Diagnostics,
+  trace: TraceFrame,
+  state: RuntimeOperationState,
+  durationMs: number,
+) {
+  const { operation: stage, outcome, issue, report } = state;
+  diagnostics.log(
+    outcome === "success" ? "info" : "warn",
+    "operation.completed",
+    {
+      stage,
+      durationMs,
+      outcome,
+      ...(issue ? { code: issue.code, error: parseJson(issue) } : {}),
+      ...(report
+        ? {
+            issues: parseJson(report.issues),
+            completedRefs: [...report.completedRefs],
+          }
+        : {}),
+    },
+    trace,
+  );
+}
 export interface RuntimeDiagnostics extends Diagnostics {
   correlate(): { traceId?: string; spanId?: string };
 }
@@ -154,13 +183,13 @@ export async function createRuntimeDiagnostics(input: {
   };
 }): Promise<RuntimeDiagnostics> {
   const { settings, logs, correlationId, traceScope } = input;
-  const logFile = join(logs, "runtime.jsonl");
+  const logFile = join(logs, runtimeLogFilename);
   let file: ReturnType<typeof createStream> | undefined;
   let fileDone: Promise<void> | undefined;
   if (settings.logging.file) {
     try {
       await mkdir(logs, { recursive: true });
-      const stream = createStream("runtime.jsonl", {
+      const stream = createStream(runtimeLogFilename, {
         path: logs,
         size: String(settings.logging.rotateBytes) + "B",
         maxFiles: settings.logging.maxFiles,
@@ -249,6 +278,9 @@ export async function createRuntimeDiagnostics(input: {
         ...(current
           ? {
               operation: current.operation,
+              ...(current.operationId === undefined
+                ? {}
+                : { operationId: current.operationId }),
               traceId: current.traceId,
               spanId: current.spanId,
               ...(current.parentSpanId === undefined
@@ -266,6 +298,9 @@ export async function createRuntimeDiagnostics(input: {
         spanId: newSpanId(),
         ...(parent ? { parentSpanId: parent.spanId } : {}),
         operation: parent?.operation ?? name,
+        ...(parent?.operationId === undefined
+          ? {}
+          : { operationId: parent.operationId }),
       };
       const root = !parent;
       const begin = performance.now();
@@ -393,3 +428,8 @@ export async function createRuntimeDiagnostics(input: {
   };
   return diagnostics;
 }
+export {
+  readOperationLog,
+  recentOperationProblems,
+  type DiagnosticEvent,
+} from "./diagnostic-reading.js";

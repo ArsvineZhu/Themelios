@@ -8,6 +8,7 @@
 <installationRoot>/
   config/
     installation.toml         # 安装级默认配置
+    instance-profiles.json    # 实例配置登记与当前选择
   instances/
     <name>/
       instance.json           # 实例 ID、applicationId、formatId
@@ -25,6 +26,12 @@
 ```
 
 应用启动或搬迁后只根据相对位置打开上述目录；路径变化时直接沿用原实例数据与引用。
+
+## 命名实例配置
+
+`Installation.profiles` 登记实例配置并持久化当前选择。安装内实例登记数据目录下的名称与实例 ID，安装根搬迁后仍按相对位置解析。外部实例登记绝对路径与实例 ID。登记与启用要求目标实例已初始化且属于同一应用和格式。每次通过配置打开时校验原登记的实例 ID，目标缺失或身份变化会报告错误。移除配置只删除登记，如该配置当前已启用，同时清除当前选择。
+
+`Installation.select` 使用显式实例名称、外部目录或配置名称。未提供显式选择时，使用当前登记配置，其次使用 `default` 实例。共享 CLI 对应 `--instance`、`--instance-path` 与 `--profile`，安装根由 `--installation` 或应用的默认入口选择。CLI 会话与离线维护使用同一解析结果。
 
 ## 排他实例锁与只读打开
 

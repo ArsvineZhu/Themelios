@@ -29,6 +29,7 @@ import type {
 import type { Network } from "@themelios/runtime/network";
 import type { Secrets } from "@themelios/runtime/secrets";
 import type { ModelTelemetry } from "./model-telemetry.js";
+import { compatibleTranscription } from "./compatible-transcription.js";
 import { z } from "zod";
 
 type ProviderOptions = Record<string, Record<string, Json>>;
@@ -39,7 +40,7 @@ export type OpenAiEndpoint = z.output<typeof openAiEndpointSchema>;
 const defaultOpenAiEndpoint: OpenAiEndpoint = "responses";
 
 const supported: Record<Protocol, readonly ModelOperation[]> = {
-  "openai-compatible": ["generate", "embed"],
+  "openai-compatible": ["generate", "embed", "transcribe"],
   openai: ["generate", "embed", "transcribe"],
   google: ["generate", "embed"],
   cohere: ["rank"],
@@ -278,6 +279,7 @@ export async function createProvider(
         language: client.chatModel,
         embedding: (name) =>
           indexedEmbedding(client.embeddingModel(name), model.identity.binding),
+        transcription: (name) => compatibleTranscription(name, options),
       };
     }
     case "openai": {

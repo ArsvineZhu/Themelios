@@ -1,4 +1,4 @@
-import { mkdir, readFile, realpath, rm } from "node:fs/promises";
+import { lstat, mkdir, readFile, realpath, rm } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { appError, type Json, parseJson, parseValue } from "@themelios/core";
 import { Liquid, type FS, type Template } from "liquidjs";
@@ -140,12 +140,16 @@ export function createPrompts(
 
   function roots({ id, templates }: PromptOwner) {
     parseValue(modelNameSchema, id, "input.invalid");
+    const resourceId =
+      "resourceId" in templates && templates.resourceId !== undefined
+        ? parseValue(modelNameSchema, templates.resourceId, "input.invalid")
+        : id;
     const declaredRoot =
       "resourceRoot" in templates ? templates.resourceRoot : undefined;
     const selectedRoot = declaredRoot ? resolve(declaredRoot) : resourceRoot;
     return {
-      base: selectedRoot ? join(selectedRoot, id) : undefined,
-      override: overrideRoot ? join(overrideRoot, id) : undefined,
+      base: selectedRoot ? join(selectedRoot, resourceId) : undefined,
+      override: overrideRoot ? join(overrideRoot, resourceId) : undefined,
     };
   }
 
@@ -370,7 +374,14 @@ export function createPrompts(
   async function verifyWritePath(path: string): Promise<void> {
     const parent = dirname(path);
     const absoluteRoot = await realpath(overrideRoot!);
-    if (!contains(absoluteRoot, await realpath(parent))) {
+    const entry = await lstat(path).catch((error) => {
+      if (absent(error)) return undefined;
+      throw error;
+    });
+    if (
+      !contains(absoluteRoot, await realpath(parent)) ||
+      entry?.isSymbolicLink()
+    ) {
       throw appError("prompt.invalid_template", {
         details: {
           template: path,
@@ -380,21 +391,91 @@ export function createPrompts(
     }
   }
 
+  async function setOverrides<I extends Json, O extends Json, RawI>(
+    task: Task<I, O, RawI>,
+    templates: Partial<Record<Role, string>>,
+  ): Promise<PromptDescription> {
+    return edits.add(async () => {
+      const paths = requireFileOverride(task);
+      const snapshot = await load(task);
+      const replacements = roles.flatMap((role) => {
+        const template = templates[role];
+        if (template === undefined) return [];
+        const path = templatePath(paths.root, paths.templates[role]);
+        let parsed: Template[];
+        try {
+          parsed = snapshot.engine.parse(template, path);
+        } catch (error) {
+          return promptError(error, task.id, path);
+        }
+        return [{ path, template, parsed }];
+      });
+      for (const { path } of replacements) {
+        await mkdir(dirname(path), { recursive: true });
+        await verifyWritePath(path);
+      }
+      const written: string[] = [];
+      try {
+        for (const { path, template, parsed } of replacements) {
+          await writeFileAtomic(path, template, { encoding: "utf8" });
+          written.push(path);
+          astCache.set(path, { text: template, parsed });
+        }
+      } catch (error) {
+        for (const path of written.reverse()) {
+          const prior = snapshot.overrides.get(path);
+          if (prior === undefined) await rm(path);
+          else await writeFileAtomic(path, prior, { encoding: "utf8" });
+          astCache.delete(path);
+        }
+        throw error;
+      }
+      return describe(task, await load(task));
+    });
+  }
+
+  function readSnapshot<I extends Json, O extends Json, RawI>(
+    task: Task<I, O, RawI>,
+  ) {
+    return edits.add(() => load(task));
+  }
+
   return {
-    async read(task) {
+    async read(task, origin = "selected") {
       if ("inline" in task.templates && task.templates.inline) {
         return resolveFileTemplates(task, {
           builtin: new Map(),
           overrides: new Map(),
         });
       }
-      return resolveFileTemplates(task, await load(task));
+      const snapshot = await readSnapshot(task);
+      if (origin === "package")
+        return resolveFileTemplates(task, {
+          ...snapshot,
+          overrides: new Map(),
+        });
+      if (origin === "instance") {
+        const { override } = roots(task);
+        const spec = task.templates as { system: string; user: string };
+        const files: PromptFileInfo[] = [];
+        const values = { system: "", user: "" };
+        for (const role of roles) {
+          if (!override) break;
+          const path = templatePath(override, spec[role]);
+          const value = snapshot.overrides.get(path);
+          if (value === undefined) continue;
+          values[role] = value;
+          files.push({ role, path, source: "override" });
+        }
+        return { ...values, files };
+      }
+      return resolveFileTemplates(task, snapshot);
     },
     async describe(task) {
       if ("inline" in task.templates && task.templates.inline) {
         return describe(task, { builtin: new Map(), overrides: new Map() });
       }
-      return describe(task, await load(task));
+      return describe(task, await readSnapshot(task));
     },
     async compile(task, variables, sources) {
       const isInline = "inline" in task.templates && task.templates.inline;
@@ -404,7 +485,7 @@ export function createPrompts(
             overrides: new Map<string, string>(),
             engine: engineFor(task),
           }
-        : await load(task);
+        : await readSnapshot(task);
       const resolved = resolveFileTemplates(task, loaded);
       const messages = await Promise.all(
         resolved.files.map(async (file) => ({
@@ -437,7 +518,7 @@ export function createPrompts(
         }));
       }
       const { base, override } = roots(task);
-      const snapshot = await load(task);
+      const snapshot = await readSnapshot(task);
       const spec = task.templates as { system: string; user: string };
       return roles.map((role) => {
         const builtinPath = templatePath(base!, spec[role]);
@@ -456,26 +537,28 @@ export function createPrompts(
         } satisfies PromptDiff;
       });
     },
-    async setOverride(task, { role, template }) {
-      return edits.add(async () => {
-        const { root, templates } = requireFileOverride(task);
-        const path = templatePath(root, templates[role]);
-        const engine = engineFor(task);
-        let parsed: Template[];
+    setOverride(task, { role, template }) {
+      return setOverrides(task, { [role]: template });
+    },
+    setOverrides,
+    async validate(task) {
+      const inline = "inline" in task.templates && task.templates.inline;
+      const snapshot = inline
+        ? {
+            builtin: new Map<string, string>(),
+            overrides: new Map<string, string>(),
+            engine: engineFor(task),
+          }
+        : await readSnapshot(task);
+      const resolved = resolveFileTemplates(task, snapshot);
+      for (const file of resolved.files) {
         try {
-          parsed = engine.parse(template, path);
+          compiledAst(resolved[file.role], file, snapshot.engine);
         } catch (error) {
-          promptError(error, task.id, path);
+          promptError(error, task.id, file.path);
         }
-        await mkdir(dirname(path), { recursive: true });
-        await verifyWritePath(path);
-        await writeFileAtomic(path, template, { encoding: "utf8" });
-        astCache.set(path, {
-          text: template,
-          parsed,
-        });
-        return describe(task, await load(task));
-      });
+      }
+      return describe(task, snapshot);
     },
     async reset(task, role) {
       return edits.add(async () => {
